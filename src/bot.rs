@@ -15,7 +15,7 @@ use crate::monobank::MonobankService;
 use crate::nbu::{currency_label, parse_currency_code, NbuClient};
 use crate::tax::{
     compute_quarter_summary, date_to_quarter, export_csv, format_context_for_ai, format_minor,
-    format_uah, kyiv_now, round2, upcoming_deadlines,
+    format_uah, kyiv_now, prev_quarter_start, round2, upcoming_deadlines,
 };
 use crate::telegram::{
     escape_html, main_keyboard, BotCommand, CallbackQuery, Message, TelegramClient,
@@ -37,7 +37,7 @@ pub fn bot_commands() -> Vec<BotCommand> {
         BotCommand { command: "start".into(), description: "Почати роботу та налаштувати ФОП".into() },
         BotCommand { command: "status".into(), description: "Зведення, податки й ліміт".into() },
         BotCommand { command: "settings".into(), description: "Налаштування (Monobank, група, ЄСВ)".into() },
-        BotCommand { command: "sync".into(), description: "Синхронізувати останні 150 днів із Monobank".into() },
+        BotCommand { command: "sync".into(), description: "Синхронізувати з 1-го числа попереднього кварталу".into() },
         BotCommand { command: "sync_year".into(), description: "Завантажити весь рік із Monobank".into() },
         BotCommand { command: "declaration".into(), description: "Цифри для декларації в Дії / ЕКПП".into() },
         BotCommand { command: "quarter".into(), description: "Деталі за квартал: /quarter [рік] [1-4]".into() },
@@ -429,7 +429,7 @@ async fn cmd_help(state: &AppState, chat_id: i64) {
         /status — поточний період, податки й ліміт\n\
         /quarter [рік] [1-4] — звіт за квартал\n\
         /declaration [рік] [1-4] — цифри для Дії / ЕКПП\n\
-        /sync — синхронізація Monobank за 150 днів (квартал + період звітності)\n\
+        /sync — синхронізація Monobank з 1-го числа попереднього кварталу\n\
         /sync_year [рік] — завантаження всього року з Monobank\n\
         /txs [квартал] — список операцій із #ID\n\
         /toggle &lt;ID&gt; — включити/виключити операцію\n\
@@ -587,7 +587,7 @@ async fn send_mono_menu(state: &AppState, user: &UserSettings, message_id: i64) 
         json!({
             "inline_keyboard": [
                 [
-                    { "text": "🔄 Синхр. (150 дн.)", "callback_data": "cb:sync_30" },
+                    { "text": "🔄 Синхр. (з мин. кв.)", "callback_data": "cb:sync_30" },
                     { "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }
                 ],
                 [{ "text": "🔗 Оновити токен", "callback_data": "cb:mono_connect_prompt" }],
@@ -685,7 +685,7 @@ async fn handle_mono_token_input(state: &AppState, user: &UserSettings, raw_toke
             let markup = json!({
                 "inline_keyboard": [
                     [
-                        { "text": "🔄 Синхр. (150 дн.)", "callback_data": "cb:sync_30" },
+                        { "text": "🔄 Синхр. (з мин. кв.)", "callback_data": "cb:sync_30" },
                         { "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }
                     ],
                     [{ "text": "⚙️ Налаштування", "callback_data": "cb:settings" }]
@@ -1066,18 +1066,28 @@ async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
         return;
     };
 
+    let today = kyiv_now().date_naive();
+    let start_date = prev_quarter_start(today);
+    let start_naive = start_date.and_hms_opt(0, 0, 0).unwrap();
+    let from_unix = Kyiv
+        .from_local_datetime(&start_naive)
+        .earliest()
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| Utc::now().timestamp() - 150 * 24 * 60 * 60);
+    let to_unix = Utc::now().timestamp();
+
     let _ = state
         .tg
         .send_message(
             user.chat_id,
-            "🔄 Синхронізую твої ФОП-рахунки Monobank за останні 150 днів (ліміт API — 1 запит/хв, це займе кілька хвилин)...",
+            &format!(
+                "🔄 Синхронізую твої ФОП-рахунки Monobank з {} (від 1-го числа попереднього кварталу; ліміт API — 1 запит/хв)...",
+                start_date
+            ),
             None,
             None,
         )
         .await;
-
-    let to_unix = Utc::now().timestamp();
-    let from_unix = to_unix - 150 * 24 * 60 * 60;
 
     match state
         .mono

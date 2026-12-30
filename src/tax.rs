@@ -44,6 +44,19 @@ pub fn date_to_quarter(date: NaiveDate) -> (i32, u32) {
     (date.year(), q)
 }
 
+/// Returns the first calendar day of the quarter immediately preceding `date`.
+/// Guarantees that syncing from this date covers the entire previous reporting quarter
+/// (even on the last filing/payment day) plus the current quarter to date.
+pub fn prev_quarter_start(date: NaiveDate) -> NaiveDate {
+    let (year, q) = date_to_quarter(date);
+    match q {
+        1 => NaiveDate::from_ymd_opt(year - 1, 10, 1).unwrap(),
+        2 => NaiveDate::from_ymd_opt(year, 1, 1).unwrap(),
+        3 => NaiveDate::from_ymd_opt(year, 4, 1).unwrap(),
+        _ => NaiveDate::from_ymd_opt(year, 7, 1).unwrap(),
+    }
+}
+
 pub fn compute_quarter_summary(
     year_txs: &[TransactionRow],
     year: i32,
@@ -537,6 +550,26 @@ mod tests {
         assert!(ds_g2.iter().any(|d| d.key == "adv_2027_01"));
         assert!(ds_g2.iter().any(|d| d.key == "decl_annual_2026"));
         assert!(ds_g2.iter().any(|d| d.key == "esv_2026_q4"));
+    }
+
+    #[test]
+    fn test_prev_quarter_start() {
+        assert_eq!(
+            prev_quarter_start(NaiveDate::from_ymd_opt(2027, 2, 9).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()
+        );
+        assert_eq!(
+            prev_quarter_start(NaiveDate::from_ymd_opt(2026, 5, 11).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+        );
+        assert_eq!(
+            prev_quarter_start(NaiveDate::from_ymd_opt(2026, 8, 17).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 4, 1).unwrap()
+        );
+        assert_eq!(
+            prev_quarter_start(NaiveDate::from_ymd_opt(2026, 12, 30).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()
+        );
     }
 
     #[test]
