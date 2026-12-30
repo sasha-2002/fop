@@ -1,0 +1,282 @@
+use anyhow::{anyhow, Context, Result};
+use reqwest::multipart;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::time::Duration;
+use tracing::warn;
+
+#[derive(Clone)]
+pub struct TelegramClient {
+    http: reqwest::Client,
+    base_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiResponse<T> {
+    ok: bool,
+    result: Option<T>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Update {
+    pub update_id: i64,
+    pub message: Option<Message>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Message {
+    pub chat: Chat,
+    pub from: Option<User>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Chat {
+    pub id: i64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct User {
+    pub id: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BotCommand {
+    pub command: String,
+    pub description: String,
+}
+
+impl TelegramClient {
+    pub fn new(token: String) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .user_agent("fop-bot/0.1")
+            .build()?;
+        let base_url = format!("https://api.telegram.org/bot{}", token);
+        Ok(Self { http, base_url })
+    }
+
+    pub async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<Update>> {
+        let url = format!("{}/getUpdates", self.base_url);
+        let payload = json!({
+            "offset": offset,
+            "timeout": timeout_secs,
+            "allowed_updates": ["message"]
+        });
+
+        let resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .context("Telegram getUpdates request failed")?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Telegram getUpdates HTTP {}: {}", status, body));
+        }
+
+        let parsed: ApiResponse<Vec<Update>> =
+            serde_json::from_str(&body).context("Failed to parse Telegram getUpdates JSON")?;
+        if !parsed.ok {
+            return Err(anyhow!(
+                "Telegram getUpdates error: {}",
+                parsed.description.unwrap_or_default()
+            ));
+        }
+        Ok(parsed.result.unwrap_or_default())
+    }
+
+    pub async fn send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<serde_json::Value>,
+    ) -> Result<()> {
+        let chunks = split_message(text, 3900);
+        let last_idx = chunks.len().saturating_sub(1);
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let markup = if idx == last_idx {
+                reply_markup.clone()
+            } else {
+                None
+            };
+            self.send_single_message(chat_id, chunk, parse_mode, markup).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_single_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<serde_json::Value>,
+    ) -> Result<()> {
+        let url = format!("{}/sendMessage", self.base_url);
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": true
+        });
+        if let Some(pm) = parse_mode {
+            payload["parse_mode"] = json!(pm);
+        }
+        if let Some(rm) = reply_markup.clone() {
+            payload["reply_markup"] = rm;
+        }
+
+        let resp = self.http.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        if status.is_success() {
+            return Ok(());
+        }
+
+        // Fallback to plain text if HTML entity parsing failed
+        if parse_mode.is_some() && status.as_u16() == 400 {
+            warn!("Telegram HTML send failed ({}), retrying as plain text", body);
+            let mut plain = json!({
+                "chat_id": chat_id,
+                "text": text,
+                "disable_web_page_preview": true
+            });
+            if let Some(rm) = reply_markup {
+                plain["reply_markup"] = rm;
+            }
+            let retry_resp = self.http.post(&url).json(&plain).send().await?;
+            if retry_resp.status().is_success() {
+                return Ok(());
+            }
+            let retry_body = retry_resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Telegram sendMessage fallback failed: {}", retry_body));
+        }
+
+        Err(anyhow!("Telegram sendMessage HTTP {}: {}", status, body))
+    }
+
+    pub async fn send_document(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        bytes: Vec<u8>,
+        caption: &str,
+    ) -> Result<()> {
+        let url = format!("{}/sendDocument", self.base_url);
+        let part = multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str("text/csv; charset=utf-8")?;
+
+        let form = multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("caption", caption.to_string())
+            .part("document", part);
+
+        let resp = self.http.post(&url).multipart(form).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Telegram sendDocument HTTP {}: {}", status, body));
+        }
+        Ok(())
+    }
+
+    pub async fn send_chat_action(&self, chat_id: i64, action: &str) {
+        let url = format!("{}/sendChatAction", self.base_url);
+        let _ = self
+            .http
+            .post(&url)
+            .json(&json!({ "chat_id": chat_id, "action": action }))
+            .send()
+            .await;
+    }
+
+    pub async fn set_my_commands(&self, commands: &[BotCommand]) -> Result<()> {
+        let url = format!("{}/setMyCommands", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({ "commands": commands }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            warn!("setMyCommands HTTP {}: {}", status, body);
+        }
+        Ok(())
+    }
+}
+
+pub fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub fn main_keyboard() -> serde_json::Value {
+    json!({
+        "keyboard": [
+            ["📊 Статус", "🔄 Синхр. Mono"],
+            ["📝 Декларація", "📅 Дедлайни"],
+            ["📋 Операції", "📥 CSV"]
+        ],
+        "resize_keyboard": true,
+        "is_persistent": true
+    })
+}
+
+fn split_message(text: &str, max_chars: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars {
+        return vec![text.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for line in text.split('\n') {
+        let line_len = line.chars().count();
+        if current_len > 0 && current_len + 1 + line_len > max_chars {
+            chunks.push(current);
+            current = String::new();
+            current_len = 0;
+        }
+        if line_len > max_chars {
+            let mut buf = String::new();
+            let mut buf_len = 0;
+            for ch in line.chars() {
+                if buf_len >= max_chars {
+                    chunks.push(buf);
+                    buf = String::new();
+                    buf_len = 0;
+                }
+                buf.push(ch);
+                buf_len += 1;
+            }
+            if !buf.is_empty() {
+                current = buf;
+                current_len = buf_len;
+            }
+        } else {
+            if current_len > 0 {
+                current.push('\n');
+                current_len += 1;
+            }
+            current.push_str(line);
+            current_len += line_len;
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
+}

@@ -1,0 +1,162 @@
+mod bot;
+mod config;
+mod db;
+mod gemini;
+mod monobank;
+mod nbu;
+mod scheduler;
+mod tax;
+mod telegram;
+
+use anyhow::Result;
+use chrono::NaiveDate;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tracing::{error, info, warn};
+
+use crate::bot::{bot_commands, handle_message, AppState};
+use crate::config::Config;
+use crate::db::Db;
+use crate::gemini::GeminiClient;
+use crate::monobank::MonobankClient;
+use crate::nbu::NbuClient;
+use crate::tax::round2;
+use crate::telegram::TelegramClient;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("fop-bot {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let config = Config::from_env();
+
+    if args.iter().any(|a| a == "--self-test") {
+        return run_self_test(&config).await;
+    }
+
+    if !config.has_telegram_token() {
+        eprintln!(
+            "ERROR: TELEGRAM_BOT_TOKEN is missing or still a placeholder.\n\
+             Edit .env (e.g. /var/www/fop-bot/.env) and set TELEGRAM_BOT_TOKEN, ALLOWED_TELEGRAM_IDS, MONOBANK_TOKEN, GEMINI_API_KEY."
+        );
+        std::process::exit(1);
+    }
+
+    let db = Db::open(&config.database_path)?;
+    let nbu = NbuClient::new()?;
+    let mono = if config.has_monobank_token() {
+        Some(MonobankClient::new(config.monobank_token.clone())?)
+    } else {
+        warn!("MONOBANK_TOKEN not configured; sync commands will be disabled until set.");
+        None
+    };
+    let gemini = if config.has_gemini_key() {
+        Some(GeminiClient::new(
+            config.gemini_api_key.clone(),
+            config.gemini_model.clone(),
+        )?)
+    } else {
+        warn!("GEMINI_API_KEY not configured; AI chat will be disabled until set.");
+        None
+    };
+    let tg = TelegramClient::new(config.telegram_bot_token.clone())?;
+
+    if let Err(e) = tg.set_my_commands(&bot_commands()).await {
+        warn!("Failed to register Telegram bot commands: {}", e);
+    }
+
+    let state = Arc::new(AppState {
+        config,
+        db,
+        nbu,
+        mono,
+        gemini,
+        tg,
+        sync_lock: Arc::new(Mutex::new(())),
+    });
+
+    scheduler::spawn_background_tasks(state.clone());
+
+    info!(
+        "fop-bot {} started (allowed_ids={:?}, mono={}, gemini={})",
+        env!("CARGO_PKG_VERSION"),
+        state.config.allowed_telegram_ids,
+        state.mono.is_some(),
+        state.gemini.is_some()
+    );
+
+    let mut offset: i64 = 0;
+    loop {
+        tokio::select! {
+            _ = shutdown_signal() => {
+                info!("Shutdown signal received, exiting cleanly.");
+                break;
+            }
+            res = state.tg.get_updates(offset, 30) => {
+                match res {
+                    Ok(updates) => {
+                        for upd in updates {
+                            offset = upd.update_id + 1;
+                            if let Some(msg) = upd.message {
+                                let st = state.clone();
+                                tokio::spawn(async move {
+                                    handle_message(st, msg).await;
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error!("Telegram polling error: {:#}", e);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_self_test(config: &Config) -> Result<()> {
+    let db = Db::open(&config.database_path)?;
+    let nbu = NbuClient::new()?;
+    let test_date = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+    let rate = nbu.get_rate(&db, 840, test_date).await?;
+    let uah = round2(1000.0 * rate);
+    let ep = round2(uah * config.fop_tax_ep_percent / 100.0);
+    let vz = round2(uah * config.fop_tax_vz_percent / 100.0);
+    println!(
+        "SELF_TEST_OK db={} usd_nbu_{}={:.4} sample_1000usd={:.2}uah ep={:.2} vz={:.2}",
+        config.database_path, test_date, rate, uah, ep, vz
+    );
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

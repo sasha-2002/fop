@@ -1,0 +1,9 @@
+/target/
+/target-linux/
+.env
+/data/
+*.db
+*.db-shm
+*.db-wal
+fop-bot
+*.exe
