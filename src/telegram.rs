@@ -126,6 +126,37 @@ impl TelegramClient {
         Ok(())
     }
 
+    pub async fn send_message_returning_id(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<serde_json::Value>,
+    ) -> Result<Option<i64>> {
+        let url = format!("{}/sendMessage", self.base_url);
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": true
+        });
+        if let Some(pm) = parse_mode {
+            payload["parse_mode"] = json!(pm);
+        }
+        if let Some(rm) = reply_markup {
+            payload["reply_markup"] = rm;
+        }
+
+        let resp = self.http.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Telegram sendMessage HTTP {}: {}", status, body));
+        }
+        let parsed: ApiResponse<Message> = serde_json::from_str(&body)
+            .context("Failed to parse Telegram sendMessage response")?;
+        Ok(parsed.result.map(|m| m.message_id))
+    }
+
     async fn send_single_message(
         &self,
         chat_id: i64,

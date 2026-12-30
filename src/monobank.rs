@@ -13,7 +13,7 @@ use crate::nbu::NbuClient;
 use crate::tax::{date_to_quarter, round2};
 
 const MONO_MIN_INTERVAL: Duration = Duration::from_secs(61);
-const CHUNK_SECONDS: i64 = 30 * 24 * 60 * 60;
+const CHUNK_SECONDS: i64 = 31 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct MonobankService {
@@ -276,6 +276,8 @@ impl MonobankService {
             chunks.push((start, end));
             start = end + 1;
         }
+        // Fetch newest periods first so recent quarter data appears in the first minutes.
+        chunks.reverse();
 
         let total_steps = accounts.len() * chunks.len();
         let mut step = 0usize;
@@ -283,18 +285,22 @@ impl MonobankService {
         for acc in &accounts {
             for &(chunk_from, chunk_to) in &chunks {
                 step += 1;
-                if total_steps > 2 {
-                    let from_d = unix_to_kyiv_date(chunk_from);
-                    let to_d = unix_to_kyiv_date(chunk_to);
-                    on_progress(format!(
-                        "Синхронізація {}/{}: {} ({}..{})",
-                        step,
-                        total_steps,
-                        crate::nbu::currency_label(acc.currency_code),
-                        from_d,
-                        to_d
-                    ));
-                }
+                let from_d = unix_to_kyiv_date(chunk_from);
+                let to_d = unix_to_kyiv_date(chunk_to);
+                let remaining_calls = total_steps.saturating_sub(step) + 1;
+                on_progress(format!(
+                    "⏳ <b>Синхронізація {}/{}</b> (~{} хв залишилось)\n\
+                    Рахунок: <b>{}</b> ({} .. {})\n\
+                    <i>Нових знайдено: {} | Вже в базі: {}</i>",
+                    step,
+                    total_steps,
+                    remaining_calls,
+                    crate::nbu::currency_label(acc.currency_code),
+                    from_d,
+                    to_d,
+                    summary.new_transactions.len(),
+                    summary.skipped_existing
+                ));
 
                 let items = self
                     .fetch_statement(user_id, token, &acc.id, chunk_from, chunk_to)

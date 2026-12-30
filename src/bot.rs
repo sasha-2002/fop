@@ -1076,24 +1076,65 @@ async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
         .unwrap_or_else(|| Utc::now().timestamp() - 150 * 24 * 60 * 60);
     let to_unix = Utc::now().timestamp();
 
-    let _ = state
+    let status_msg_id = state
         .tg
-        .send_message(
+        .send_message_returning_id(
             user.chat_id,
             &format!(
-                "🔄 Синхронізую твої ФОП-рахунки Monobank з {} (від 1-го числа попереднього кварталу; ліміт API — 1 запит/хв)...",
+                "🔄 Синхронізую твої ФОП-рахунки Monobank з <b>{}</b> (від 1-го числа попереднього кварталу)...\n<i>Ліміт API: 1 запит/хв. Прогрес оновлюватиметься в цьому повідомленні.</i>",
                 start_date
             ),
-            None,
+            Some("HTML"),
             None,
         )
-        .await;
-
-    match state
-        .mono
-        .sync_range(user.user_id, &token, &state.db, &state.nbu, from_unix, to_unix, |_| {})
         .await
-    {
+        .ok()
+        .flatten();
+
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let tg_prog = state.tg.clone();
+    let chat_id = user.chat_id;
+    let prog_task = tokio::spawn(async move {
+        while let Some(text) = prog_rx.recv().await {
+            if let Some(mid) = status_msg_id {
+                let _ = tg_prog
+                    .edit_message_text(chat_id, mid, &text, Some("HTML"), None)
+                    .await;
+            }
+        }
+    });
+
+    let res = state
+        .mono
+        .sync_range(
+            user.user_id,
+            &token,
+            &state.db,
+            &state.nbu,
+            from_unix,
+            to_unix,
+            |p| {
+                info!("sync user={} progress: {}", user.user_id, p.replace('\n', " "));
+                let _ = prog_tx.send(p);
+            },
+        )
+        .await;
+    drop(prog_tx);
+    let _ = prog_task.await;
+
+    if let Some(mid) = status_msg_id {
+        let done_text = if res.is_ok() {
+            format!("✅ Синхронізація з <b>{}</b> завершена!", start_date)
+        } else {
+            "⚠️ Синхронізація завершилась із помилкою.".to_string()
+        };
+        let _ = state
+            .tg
+            .edit_message_text(user.chat_id, mid, &done_text, Some("HTML"), None)
+            .await;
+    }
+
+    match res {
         Ok(summary) => {
             let mut msg = format!(
                 "<b>✅ Синхронізація завершена</b>\n\n\
@@ -1204,18 +1245,20 @@ async fn cmd_sync_year(state: Arc<AppState>, user: UserSettings, args: &[&str]) 
         return;
     }
 
-    let _ = state
+    let status_msg_id = state
         .tg
-        .send_message(
+        .send_message_returning_id(
             user.chat_id,
             &format!(
-                "⏳ Запускаю фонове завантаження {} року з Monobank.\nЧерез ліміт API (1 запит/хв) це займе кілька хвилин — я повідомлю, коли закінчу.",
+                "⏳ Запускаю фонове завантаження <b>{}</b> року з Monobank.\n<i>Ліміт API: 1 запит/хв. Прогрес оновлюватиметься в цьому повідомленні.</i>",
                 year
             ),
-            None,
+            Some("HTML"),
             None,
         )
-        .await;
+        .await
+        .ok()
+        .flatten();
 
     tokio::spawn(async move {
         let _guard = user_lock.lock().await;
@@ -1241,6 +1284,19 @@ async fn cmd_sync_year(state: Arc<AppState>, user: UserSettings, args: &[&str]) 
             .unwrap_or(now_unix);
         let to_unix = year_end_ts.min(now_unix);
 
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let tg_prog = state.tg.clone();
+        let chat_id = user.chat_id;
+        let prog_task = tokio::spawn(async move {
+            while let Some(text) = prog_rx.recv().await {
+                if let Some(mid) = status_msg_id {
+                    let _ = tg_prog
+                        .edit_message_text(chat_id, mid, &text, Some("HTML"), None)
+                        .await;
+                }
+            }
+        });
+
         let res = state
             .mono
             .sync_range(
@@ -1250,9 +1306,26 @@ async fn cmd_sync_year(state: Arc<AppState>, user: UserSettings, args: &[&str]) 
                 &state.nbu,
                 from_unix,
                 to_unix,
-                |p| info!("sync_year user={} progress: {}", user.user_id, p),
+                |p| {
+                    info!("sync_year user={} progress: {}", user.user_id, p.replace('\n', " "));
+                    let _ = prog_tx.send(p);
+                },
             )
             .await;
+        drop(prog_tx);
+        let _ = prog_task.await;
+
+        if let Some(mid) = status_msg_id {
+            let done_text = if res.is_ok() {
+                format!("✅ Завантаження <b>{}</b> року завершено!", year)
+            } else {
+                "⚠️ Завантаження завершилось із помилкою.".to_string()
+            };
+            let _ = state
+                .tg
+                .edit_message_text(user.chat_id, mid, &done_text, Some("HTML"), None)
+                .await;
+        }
 
         match res {
             Ok(summary) => {
