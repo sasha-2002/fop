@@ -4,6 +4,59 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+pub const DEFAULT_LIMIT_GROUP_1: f64 = 1_444_049.0;
+pub const DEFAULT_LIMIT_GROUP_2: f64 = 7_211_598.0;
+pub const DEFAULT_LIMIT_GROUP_3: f64 = 10_091_049.0;
+pub const DEFAULT_ESV_MONTHLY_UAH: f64 = 1_902.34;
+
+#[derive(Clone, Debug)]
+pub struct UserSettings {
+    pub user_id: i64,
+    pub chat_id: i64,
+    #[allow(dead_code)]
+    pub username: String,
+    #[allow(dead_code)]
+    pub first_name: String,
+    pub fop_group: u8,
+    pub vat_payer: bool,
+    pub ep_percent: f64,
+    pub vz_percent: f64,
+    pub annual_limit_uah: f64,
+    pub esv_exempt: bool,
+    pub esv_monthly_uah: f64,
+    pub monobank_token_enc: String,
+    pub auto_sync_enabled: bool,
+    pub reminders_enabled: bool,
+    pub pending_action: String,
+    pub last_mono_sync: String,
+}
+
+impl UserSettings {
+    pub fn has_monobank(&self) -> bool {
+        !self.monobank_token_enc.is_empty()
+    }
+
+    pub fn profile_label(&self) -> String {
+        match self.fop_group {
+            1 => "1 група (фіксований ЄП + ВЗ)".to_string(),
+            2 => "2 група (фіксований ЄП + ВЗ)".to_string(),
+            _ => {
+                if self.vat_payer {
+                    format!(
+                        "3 група — {:.0}% ЄП + {:.0}% ВЗ (+ ПДВ)",
+                        self.ep_percent, self.vz_percent
+                    )
+                } else {
+                    format!(
+                        "3 група — {:.0}% ЄП + {:.0}% ВЗ (без ПДВ)",
+                        self.ep_percent, self.vz_percent
+                    )
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AccountRow {
     pub id: String,
@@ -72,8 +125,9 @@ impl Db {
         if path != ":memory:" {
             if let Some(parent) = Path::new(path).parent() {
                 if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .with_context(|| format!("Failed to create database directory {:?}", parent))?;
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("Failed to create database directory {:?}", parent)
+                    })?;
                 }
             }
         }
@@ -81,104 +135,432 @@ impl Db {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite database at {}", path))?;
 
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
 
-            CREATE TABLE IF NOT EXISTS accounts (
-                id TEXT PRIMARY KEY,
-                iban TEXT NOT NULL DEFAULT '',
-                currency_code INTEGER NOT NULL,
-                account_type TEXT NOT NULL,
-                balance INTEGER NOT NULL,
-                updated_at TEXT NOT NULL
-            );
+        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version < 2 {
+            conn.execute_batch(
+                "
+                BEGIN;
+                DROP TABLE IF EXISTS accounts;
+                DROP TABLE IF EXISTS transactions;
+                DROP TABLE IF EXISTS meta;
+                DROP TABLE IF EXISTS chat_history;
 
-            CREATE TABLE IF NOT EXISTS transactions (
-                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ext_id TEXT UNIQUE NOT NULL,
-                account_id TEXT NOT NULL,
-                tx_time INTEGER NOT NULL,
-                kyiv_date TEXT NOT NULL,
-                year INTEGER NOT NULL,
-                quarter INTEGER NOT NULL,
-                currency_code INTEGER NOT NULL,
-                amount_minor INTEGER NOT NULL,
-                swift_fee_minor INTEGER NOT NULL DEFAULT 0,
-                nbu_rate REAL NOT NULL,
-                uah_income REAL NOT NULL,
-                description TEXT NOT NULL,
-                counter_name TEXT NOT NULL,
-                included_in_income INTEGER NOT NULL DEFAULT 1,
-                exclude_reason TEXT NOT NULL DEFAULT '',
-                source TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    first_name TEXT NOT NULL DEFAULT '',
+                    fop_group INTEGER NOT NULL DEFAULT 3,
+                    vat_payer INTEGER NOT NULL DEFAULT 0,
+                    ep_percent REAL NOT NULL DEFAULT 5.0,
+                    vz_percent REAL NOT NULL DEFAULT 1.0,
+                    annual_limit_uah REAL NOT NULL DEFAULT 10091049.0,
+                    esv_exempt INTEGER NOT NULL DEFAULT 0,
+                    esv_monthly_uah REAL NOT NULL DEFAULT 1902.34,
+                    monobank_token_enc TEXT NOT NULL DEFAULT '',
+                    auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
+                    reminders_enabled INTEGER NOT NULL DEFAULT 1,
+                    pending_action TEXT NOT NULL DEFAULT '',
+                    last_mono_sync TEXT NOT NULL DEFAULT '',
+                    ai_requests_date TEXT NOT NULL DEFAULT '',
+                    ai_requests_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
 
-            CREATE INDEX IF NOT EXISTS idx_tx_year_quarter ON transactions (year, quarter, tx_time);
+                CREATE TABLE IF NOT EXISTS accounts (
+                    user_id INTEGER NOT NULL,
+                    id TEXT NOT NULL,
+                    iban TEXT NOT NULL DEFAULT '',
+                    currency_code INTEGER NOT NULL,
+                    account_type TEXT NOT NULL,
+                    balance INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, id)
+                );
 
-            CREATE TABLE IF NOT EXISTS nbu_rates (
-                currency_code INTEGER NOT NULL,
-                rate_date TEXT NOT NULL,
-                rate REAL NOT NULL,
-                PRIMARY KEY (currency_code, rate_date)
-            );
+                CREATE TABLE IF NOT EXISTS transactions (
+                    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    ext_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    tx_time INTEGER NOT NULL,
+                    kyiv_date TEXT NOT NULL,
+                    year INTEGER NOT NULL,
+                    quarter INTEGER NOT NULL,
+                    currency_code INTEGER NOT NULL,
+                    amount_minor INTEGER NOT NULL,
+                    swift_fee_minor INTEGER NOT NULL DEFAULT 0,
+                    nbu_rate REAL NOT NULL,
+                    uah_income REAL NOT NULL,
+                    description TEXT NOT NULL,
+                    counter_name TEXT NOT NULL,
+                    included_in_income INTEGER NOT NULL DEFAULT 1,
+                    exclude_reason TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (user_id, ext_id)
+                );
 
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
+                CREATE INDEX IF NOT EXISTS idx_tx_user_year_q
+                    ON transactions (user_id, year, quarter, tx_time);
 
-            CREATE TABLE IF NOT EXISTS chat_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id INTEGER NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS nbu_rates (
+                    currency_code INTEGER NOT NULL,
+                    rate_date TEXT NOT NULL,
+                    rate REAL NOT NULL,
+                    PRIMARY KEY (currency_code, rate_date)
+                );
 
-            CREATE INDEX IF NOT EXISTS idx_chat_history_chat ON chat_history (chat_id, id);
-            ",
-        )
-        .context("Failed to initialize SQLite schema")?;
+                CREATE TABLE IF NOT EXISTS user_meta (
+                    user_id INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (user_id, key)
+                );
+
+                CREATE TABLE IF NOT EXISTS chat_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_chat_history_user
+                    ON chat_history (user_id, id);
+
+                PRAGMA user_version = 2;
+                COMMIT;
+                ",
+            )
+            .context("Failed to migrate SQLite schema to v2")?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    pub fn upsert_account(&self, acc: &AccountRow) -> Result<()> {
+    pub fn get_or_create_user(
+        &self,
+        user_id: i64,
+        chat_id: i64,
+        username: &str,
+        first_name: &str,
+    ) -> Result<(UserSettings, bool)> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let existing = query_user(&conn, user_id)?;
+        if let Some(u) = existing {
+            if u.chat_id != chat_id || u.username != username || u.first_name != first_name {
+                conn.execute(
+                    "UPDATE users SET chat_id = ?1, username = ?2, first_name = ?3, updated_at = ?4 WHERE user_id = ?5",
+                    params![chat_id, username, first_name, now, user_id],
+                )?;
+                let updated = query_user(&conn, user_id)?
+                    .expect("user must exist after update");
+                return Ok((updated, false));
+            }
+            return Ok((u, false));
+        }
+
+        conn.execute(
+            "INSERT INTO users (
+                user_id, chat_id, username, first_name,
+                fop_group, vat_payer, ep_percent, vz_percent, annual_limit_uah,
+                esv_exempt, esv_monthly_uah, monobank_token_enc,
+                auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync,
+                ai_requests_date, ai_requests_count, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 3, 0, 5.0, 1.0, ?5, 0, ?6, '', 1, 1, '', '', '', 0, ?7, ?7)",
+            params![
+                user_id,
+                chat_id,
+                username,
+                first_name,
+                DEFAULT_LIMIT_GROUP_3,
+                DEFAULT_ESV_MONTHLY_UAH,
+                now
+            ],
+        )?;
+
+        let created = query_user(&conn, user_id)?.expect("user must exist after insert");
+        Ok((created, true))
+    }
+
+    pub fn get_user(&self, user_id: i64) -> Result<Option<UserSettings>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        query_user(&conn, user_id)
+    }
+
+    pub fn list_users_for_auto_sync(&self) -> Result<Vec<UserSettings>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT user_id, chat_id, username, first_name,
+                    fop_group, vat_payer, ep_percent, vz_percent, annual_limit_uah,
+                    esv_exempt, esv_monthly_uah, monobank_token_enc,
+                    auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync
+             FROM users
+             WHERE auto_sync_enabled = 1 AND monobank_token_enc != ''",
+        )?;
+        let rows = stmt
+            .query_map([], map_user_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_users_for_reminders(&self) -> Result<Vec<UserSettings>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT user_id, chat_id, username, first_name,
+                    fop_group, vat_payer, ep_percent, vz_percent, annual_limit_uah,
+                    esv_exempt, esv_monthly_uah, monobank_token_enc,
+                    auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync
+             FROM users
+             WHERE reminders_enabled = 1",
+        )?;
+        let rows = stmt
+            .query_map([], map_user_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn count_users_stats(&self) -> Result<(i64, i64, i64)> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let total_users: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        let mono_users: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE monobank_token_enc != ''",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_txs: i64 = conn.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?;
+        Ok((total_users, mono_users, total_txs))
+    }
+
+    pub fn set_fop_profile(
+        &self,
+        user_id: i64,
+        fop_group: u8,
+        vat_payer: bool,
+        ep_percent: f64,
+        vz_percent: f64,
+        annual_limit_uah: f64,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO accounts (id, iban, currency_code, account_type, balance, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET
+            "UPDATE users
+             SET fop_group = ?1, vat_payer = ?2, ep_percent = ?3, vz_percent = ?4,
+                 annual_limit_uah = ?5, updated_at = ?6
+             WHERE user_id = ?7",
+            params![
+                fop_group as i64,
+                if vat_payer { 1 } else { 0 },
+                ep_percent,
+                vz_percent,
+                annual_limit_uah,
+                now,
+                user_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_esv_exempt(&self, user_id: i64, exempt: bool) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET esv_exempt = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![if exempt { 1 } else { 0 }, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_annual_limit(&self, user_id: i64, limit_uah: f64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET annual_limit_uah = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![limit_uah, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_monobank_token(&self, user_id: i64, token_enc: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET monobank_token_enc = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![token_enc, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_monobank_connection(&self, user_id: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET monobank_token_enc = '', last_mono_sync = '', updated_at = ?1 WHERE user_id = ?2",
+            params![now, user_id],
+        )?;
+        conn.execute("DELETE FROM accounts WHERE user_id = ?1", params![user_id])?;
+        Ok(())
+    }
+
+    pub fn set_auto_sync(&self, user_id: i64, enabled: bool) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET auto_sync_enabled = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![if enabled { 1 } else { 0 }, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_reminders(&self, user_id: i64, enabled: bool) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET reminders_enabled = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![if enabled { 1 } else { 0 }, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_pending_action(&self, user_id: i64, action: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET pending_action = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![action, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_last_mono_sync(&self, user_id: i64, ts: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET last_mono_sync = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![ts, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    /// Checks per-user daily AI quota. If `limit == 0`, unlimited.
+    /// Returns `Ok(true)` if allowed (and increments counter), `Ok(false)` if quota exceeded.
+    pub fn check_and_increment_ai_quota(
+        &self,
+        user_id: i64,
+        today_str: &str,
+        limit: u32,
+    ) -> Result<bool> {
+        if limit == 0 {
+            return Ok(true);
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT ai_requests_date, ai_requests_count FROM users WHERE user_id = ?1",
+                params![user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((last_date, count)) = row else {
+            return Ok(false);
+        };
+        let current = if last_date == today_str { count } else { 0 };
+        if current >= limit as i64 {
+            return Ok(false);
+        }
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE users SET ai_requests_date = ?1, ai_requests_count = ?2, updated_at = ?3 WHERE user_id = ?4",
+            params![today_str, current + 1, now, user_id],
+        )?;
+        Ok(true)
+    }
+
+    pub fn delete_user_financial_data(&self, user_id: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute("DELETE FROM transactions WHERE user_id = ?1", params![user_id])?;
+        conn.execute("DELETE FROM accounts WHERE user_id = ?1", params![user_id])?;
+        conn.execute("DELETE FROM chat_history WHERE user_id = ?1", params![user_id])?;
+        conn.execute("DELETE FROM user_meta WHERE user_id = ?1", params![user_id])?;
+        conn.execute(
+            "UPDATE users
+             SET monobank_token_enc = '', last_mono_sync = '', pending_action = '', updated_at = ?1
+             WHERE user_id = ?2",
+            params![now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_account(&self, user_id: i64, acc: &AccountRow) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT INTO accounts (user_id, id, iban, currency_code, account_type, balance, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(user_id, id) DO UPDATE SET
                  iban = excluded.iban,
                  currency_code = excluded.currency_code,
                  account_type = excluded.account_type,
                  balance = excluded.balance,
                  updated_at = excluded.updated_at",
-            params![acc.id, acc.iban, acc.currency_code, acc.account_type, acc.balance, now],
+            params![
+                user_id,
+                acc.id,
+                acc.iban,
+                acc.currency_code,
+                acc.account_type,
+                acc.balance,
+                now
+            ],
         )?;
         Ok(())
     }
 
-    /// Inserts a transaction if `ext_id` does not exist yet.
-    /// Returns `Some(TransactionRow)` if newly inserted, or `None` if it already existed
-    /// (preserving user's manual `included_in_income` / `swift_fee_minor` overrides).
-    pub fn insert_transaction_if_new(&self, tx: &NewTransaction) -> Result<Option<TransactionRow>> {
+    pub fn list_user_accounts(&self, user_id: i64) -> Result<Vec<AccountRow>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, iban, currency_code, account_type, balance
+             FROM accounts
+             WHERE user_id = ?1
+             ORDER BY currency_code ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(AccountRow {
+                    id: r.get(0)?,
+                    iban: r.get(1)?,
+                    currency_code: r.get(2)?,
+                    account_type: r.get(3)?,
+                    balance: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn insert_transaction_if_new(
+        &self,
+        user_id: i64,
+        tx: &NewTransaction,
+    ) -> Result<Option<TransactionRow>> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("db mutex poisoned");
         let changed = conn.execute(
             "INSERT OR IGNORE INTO transactions (
-                ext_id, account_id, tx_time, kyiv_date, year, quarter,
+                user_id, ext_id, account_id, tx_time, kyiv_date, year, quarter,
                 currency_code, amount_minor, swift_fee_minor, nbu_rate, uah_income,
                 description, counter_name, included_in_income, exclude_reason, source, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
+                user_id,
                 tx.ext_id,
                 tx.account_id,
                 tx.tx_time,
@@ -225,60 +607,78 @@ impl Db {
         }))
     }
 
-    pub fn list_transactions_by_year(&self, year: i32) -> Result<Vec<TransactionRow>> {
+    pub fn list_transactions_by_year(
+        &self,
+        user_id: i64,
+        year: i32,
+    ) -> Result<Vec<TransactionRow>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT row_id, ext_id, account_id, tx_time, kyiv_date, year, quarter,
                     currency_code, amount_minor, swift_fee_minor, nbu_rate, uah_income,
                     description, counter_name, included_in_income, exclude_reason, source
              FROM transactions
-             WHERE year = ?1
+             WHERE user_id = ?1 AND year = ?2
              ORDER BY tx_time ASC, row_id ASC",
         )?;
         let rows = stmt
-            .query_map(params![year], map_tx_row)?
+            .query_map(params![user_id, year], map_tx_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    pub fn list_transactions_by_quarter(&self, year: i32, quarter: u32) -> Result<Vec<TransactionRow>> {
+    pub fn list_transactions_by_quarter(
+        &self,
+        user_id: i64,
+        year: i32,
+        quarter: u32,
+    ) -> Result<Vec<TransactionRow>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT row_id, ext_id, account_id, tx_time, kyiv_date, year, quarter,
                     currency_code, amount_minor, swift_fee_minor, nbu_rate, uah_income,
                     description, counter_name, included_in_income, exclude_reason, source
              FROM transactions
-             WHERE year = ?1 AND quarter = ?2
+             WHERE user_id = ?1 AND year = ?2 AND quarter = ?3
              ORDER BY tx_time ASC, row_id ASC",
         )?;
         let rows = stmt
-            .query_map(params![year, quarter], map_tx_row)?
+            .query_map(params![user_id, year, quarter], map_tx_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    pub fn list_recent_transactions(&self, limit: usize) -> Result<Vec<TransactionRow>> {
+    pub fn list_recent_transactions(
+        &self,
+        user_id: i64,
+        limit: usize,
+    ) -> Result<Vec<TransactionRow>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT row_id, ext_id, account_id, tx_time, kyiv_date, year, quarter,
                     currency_code, amount_minor, swift_fee_minor, nbu_rate, uah_income,
                     description, counter_name, included_in_income, exclude_reason, source
              FROM transactions
+             WHERE user_id = ?1
              ORDER BY tx_time DESC, row_id DESC
-             LIMIT ?1",
+             LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], map_tx_row)?
+            .query_map(params![user_id, limit as i64], map_tx_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    pub fn toggle_transaction_included(&self, row_id: i64) -> Result<Option<TransactionRow>> {
+    pub fn toggle_transaction_included(
+        &self,
+        user_id: i64,
+        row_id: i64,
+    ) -> Result<Option<TransactionRow>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let current: Option<i64> = conn
             .query_row(
-                "SELECT included_in_income FROM transactions WHERE row_id = ?1",
-                params![row_id],
+                "SELECT included_in_income FROM transactions WHERE row_id = ?1 AND user_id = ?2",
+                params![row_id, user_id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -286,29 +686,38 @@ impl Db {
             return Ok(None);
         };
         let new_val = if val == 0 { 1 } else { 0 };
-        let new_reason = if new_val == 0 { "Виключено вручну" } else { "" };
+        let new_reason = if new_val == 0 {
+            "Виключено вручну"
+        } else {
+            ""
+        };
         conn.execute(
-            "UPDATE transactions SET included_in_income = ?1, exclude_reason = ?2 WHERE row_id = ?3",
-            params![new_val, new_reason, row_id],
+            "UPDATE transactions SET included_in_income = ?1, exclude_reason = ?2 WHERE row_id = ?3 AND user_id = ?4",
+            params![new_val, new_reason, row_id, user_id],
         )?;
         let row = conn.query_row(
             "SELECT row_id, ext_id, account_id, tx_time, kyiv_date, year, quarter,
                     currency_code, amount_minor, swift_fee_minor, nbu_rate, uah_income,
                     description, counter_name, included_in_income, exclude_reason, source
              FROM transactions
-             WHERE row_id = ?1",
-            params![row_id],
+             WHERE row_id = ?1 AND user_id = ?2",
+            params![row_id, user_id],
             map_tx_row,
         )?;
         Ok(Some(row))
     }
 
-    pub fn set_transaction_swift_fee(&self, row_id: i64, fee_minor: i64) -> Result<Option<TransactionRow>> {
+    pub fn set_transaction_swift_fee(
+        &self,
+        user_id: i64,
+        row_id: i64,
+        fee_minor: i64,
+    ) -> Result<Option<TransactionRow>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let found: Option<(i64, f64)> = conn
             .query_row(
-                "SELECT amount_minor, nbu_rate FROM transactions WHERE row_id = ?1",
-                params![row_id],
+                "SELECT amount_minor, nbu_rate FROM transactions WHERE row_id = ?1 AND user_id = ?2",
+                params![row_id, user_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -318,16 +727,16 @@ impl Db {
         let total_minor = amount_minor + fee_minor;
         let uah_income = ((total_minor as f64 / 100.0) * nbu_rate * 100.0).round() / 100.0;
         conn.execute(
-            "UPDATE transactions SET swift_fee_minor = ?1, uah_income = ?2 WHERE row_id = ?3",
-            params![fee_minor, uah_income, row_id],
+            "UPDATE transactions SET swift_fee_minor = ?1, uah_income = ?2 WHERE row_id = ?3 AND user_id = ?4",
+            params![fee_minor, uah_income, row_id, user_id],
         )?;
         let row = conn.query_row(
             "SELECT row_id, ext_id, account_id, tx_time, kyiv_date, year, quarter,
                     currency_code, amount_minor, swift_fee_minor, nbu_rate, uah_income,
                     description, counter_name, included_in_income, exclude_reason, source
              FROM transactions
-             WHERE row_id = ?1",
-            params![row_id],
+             WHERE row_id = ?1 AND user_id = ?2",
+            params![row_id, user_id],
             map_tx_row,
         )?;
         Ok(Some(row))
@@ -356,54 +765,58 @@ impl Db {
         Ok(())
     }
 
-    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+    pub fn get_user_meta(&self, user_id: i64, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let val = conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM user_meta WHERE user_id = ?1 AND key = ?2",
+                params![user_id, key],
+                |r| r.get(0),
+            )
             .optional()?;
         Ok(val)
     }
 
-    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+    pub fn set_user_meta(&self, user_id: i64, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
+            "INSERT INTO user_meta (user_id, key, value)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value",
+            params![user_id, key, value],
         )?;
         Ok(())
     }
 
-    pub fn append_chat(&self, chat_id: i64, role: &str, content: &str) -> Result<()> {
+    pub fn append_chat(&self, user_id: i64, role: &str, content: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
-            "INSERT INTO chat_history (chat_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![chat_id, role, content, now],
+            "INSERT INTO chat_history (user_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, role, content, now],
         )?;
-        // Keep only the latest 24 messages (12 turns) per chat.
         conn.execute(
             "DELETE FROM chat_history
-             WHERE chat_id = ?1 AND id NOT IN (
-                 SELECT id FROM chat_history WHERE chat_id = ?1 ORDER BY id DESC LIMIT 24
+             WHERE user_id = ?1 AND id NOT IN (
+                 SELECT id FROM chat_history WHERE user_id = ?1 ORDER BY id DESC LIMIT 24
              )",
-            params![chat_id],
+            params![user_id],
         )?;
         Ok(())
     }
 
-    pub fn get_chat_history(&self, chat_id: i64, limit: usize) -> Result<Vec<ChatMessage>> {
+    pub fn get_chat_history(&self, user_id: i64, limit: usize) -> Result<Vec<ChatMessage>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT role, content FROM (
                  SELECT id, role, content FROM chat_history
-                 WHERE chat_id = ?1
+                 WHERE user_id = ?1
                  ORDER BY id DESC
                  LIMIT ?2
              ) ORDER BY id ASC",
         )?;
         let rows = stmt
-            .query_map(params![chat_id, limit as i64], |r| {
+            .query_map(params![user_id, limit as i64], |r| {
                 Ok(ChatMessage {
                     role: r.get(0)?,
                     content: r.get(1)?,
@@ -413,11 +826,45 @@ impl Db {
         Ok(rows)
     }
 
-    pub fn clear_chat_history(&self, chat_id: i64) -> Result<()> {
+    pub fn clear_chat_history(&self, user_id: i64) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute("DELETE FROM chat_history WHERE chat_id = ?1", params![chat_id])?;
+        conn.execute("DELETE FROM chat_history WHERE user_id = ?1", params![user_id])?;
         Ok(())
     }
+}
+
+fn query_user(conn: &Connection, user_id: i64) -> Result<Option<UserSettings>> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id, chat_id, username, first_name,
+                fop_group, vat_payer, ep_percent, vz_percent, annual_limit_uah,
+                esv_exempt, esv_monthly_uah, monobank_token_enc,
+                auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync
+         FROM users
+         WHERE user_id = ?1",
+    )?;
+    let row = stmt.query_row(params![user_id], map_user_row).optional()?;
+    Ok(row)
+}
+
+fn map_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserSettings> {
+    Ok(UserSettings {
+        user_id: row.get(0)?,
+        chat_id: row.get(1)?,
+        username: row.get(2)?,
+        first_name: row.get(3)?,
+        fop_group: row.get::<_, i64>(4)? as u8,
+        vat_payer: row.get::<_, i64>(5)? != 0,
+        ep_percent: row.get(6)?,
+        vz_percent: row.get(7)?,
+        annual_limit_uah: row.get(8)?,
+        esv_exempt: row.get::<_, i64>(9)? != 0,
+        esv_monthly_uah: row.get(10)?,
+        monobank_token_enc: row.get(11)?,
+        auto_sync_enabled: row.get::<_, i64>(12)? != 0,
+        reminders_enabled: row.get::<_, i64>(13)? != 0,
+        pending_action: row.get(14)?,
+        last_mono_sync: row.get(15)?,
+    })
 }
 
 fn map_tx_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransactionRow> {
@@ -440,4 +887,67 @@ fn map_tx_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransactionRow> {
         exclude_reason: row.get(15)?,
         source: row.get(16)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_multi_tenant_isolation() {
+        let db = Db::open(":memory:").unwrap();
+        let (u1, is_new1) = db.get_or_create_user(1001, 1001, "alice", "Alice").unwrap();
+        let (u2, is_new2) = db.get_or_create_user(2002, 2002, "bob", "Bob").unwrap();
+        assert!(is_new1 && is_new2);
+        assert!(!u1.esv_exempt);
+        assert!(!u2.esv_exempt);
+
+        let tx_a = NewTransaction {
+            ext_id: "mono:same_id".to_string(),
+            account_id: "acc1".to_string(),
+            tx_time: 100,
+            kyiv_date: "2026-12-10".to_string(),
+            year: 2026,
+            quarter: 4,
+            currency_code: 840,
+            amount_minor: 100_000,
+            swift_fee_minor: 0,
+            nbu_rate: 45.0,
+            uah_income: 45_000.0,
+            description: "Alice invoice".to_string(),
+            counter_name: "Acme".to_string(),
+            included_in_income: true,
+            exclude_reason: String::new(),
+            source: "monobank".to_string(),
+        };
+
+        let inserted_a = db.insert_transaction_if_new(u1.user_id, &tx_a).unwrap().unwrap();
+        // Same ext_id for User B is allowed because UNIQUE is (user_id, ext_id)
+        let inserted_b = db.insert_transaction_if_new(u2.user_id, &tx_a).unwrap().unwrap();
+        assert_ne!(inserted_a.row_id, inserted_b.row_id);
+
+        // User B CANNOT toggle or modify User A's transaction
+        assert!(db.toggle_transaction_included(u2.user_id, inserted_a.row_id).unwrap().is_none());
+        assert!(db.set_transaction_swift_fee(u2.user_id, inserted_a.row_id, 2500).unwrap().is_none());
+
+        // User A CAN toggle their own transaction
+        let toggled = db.toggle_transaction_included(u1.user_id, inserted_a.row_id).unwrap().unwrap();
+        assert!(!toggled.included_in_income);
+
+        // User B's transaction remains unaffected
+        let b_txs = db.list_transactions_by_year(u2.user_id, 2026).unwrap();
+        assert_eq!(b_txs.len(), 1);
+        assert!(b_txs[0].included_in_income);
+    }
+
+    #[test]
+    fn test_ai_daily_quota() {
+        let db = Db::open(":memory:").unwrap();
+        db.get_or_create_user(42, 42, "test", "Test").unwrap();
+        assert!(db.check_and_increment_ai_quota(42, "2026-12-30", 2).unwrap());
+        assert!(db.check_and_increment_ai_quota(42, "2026-12-30", 2).unwrap());
+        assert!(!db.check_and_increment_ai_quota(42, "2026-12-30", 2).unwrap());
+        // Next day resets quota
+        assert!(db.check_and_increment_ai_quota(42, "2026-12-31", 2).unwrap());
+    }
 }

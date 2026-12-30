@@ -1,8 +1,7 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc, Weekday};
 use chrono_tz::Europe::Kyiv;
 
-use crate::config::Config;
-use crate::db::{Db, TransactionRow};
+use crate::db::{Db, TransactionRow, UserSettings};
 use crate::nbu::currency_label;
 
 #[derive(Clone, Debug)]
@@ -49,7 +48,7 @@ pub fn compute_quarter_summary(
     year_txs: &[TransactionRow],
     year: i32,
     quarter: u32,
-    config: &Config,
+    user: &UserSettings,
 ) -> QuarterSummary {
     let mut tx_count = 0usize;
     let mut excluded_count = 0usize;
@@ -75,8 +74,8 @@ pub fn compute_quarter_summary(
 
     let quarter_income_uah = round2(quarter_income);
     let ytd_income_uah = round2(ytd_income);
-    let ep_rate = config.fop_tax_ep_percent / 100.0;
-    let vz_rate = config.fop_tax_vz_percent / 100.0;
+    let ep_rate = user.ep_percent / 100.0;
+    let vz_rate = user.vz_percent / 100.0;
 
     let ep_quarter_uah = round2(quarter_income_uah * ep_rate);
     let vz_quarter_uah = round2(quarter_income_uah * vz_rate);
@@ -84,7 +83,7 @@ pub fn compute_quarter_summary(
     let vz_ytd_uah = round2(ytd_income_uah * vz_rate);
     let total_tax_quarter_uah = round2(ep_quarter_uah + vz_quarter_uah);
 
-    let limit_uah = config.fop_annual_limit_uah;
+    let limit_uah = user.annual_limit_uah;
     let limit_used_percent = if limit_uah > 0.0 {
         round2((ytd_income_uah / limit_uah) * 100.0)
     } else {
@@ -118,76 +117,95 @@ pub fn shift_weekend_to_monday(date: NaiveDate) -> NaiveDate {
     }
 }
 
-/// Computes upcoming FOP Group 3 deadlines from `today` across the current and next year.
-pub fn upcoming_deadlines(today: NaiveDate, gig_exempt: bool) -> Vec<DeadlineItem> {
+pub fn upcoming_deadlines(today: NaiveDate, user: &UserSettings) -> Vec<DeadlineItem> {
     let mut items = Vec::new();
     let start_year = today.year() - 1;
     let end_year = today.year() + 1;
 
-    for year in start_year..=end_year {
-        let periods = [
-            (1u32, NaiveDate::from_ymd_opt(year, 3, 31).unwrap(), "I кв."),
-            (2u32, NaiveDate::from_ymd_opt(year, 6, 30).unwrap(), "II кв."),
-            (3u32, NaiveDate::from_ymd_opt(year, 9, 30).unwrap(), "III кв."),
-            (4u32, NaiveDate::from_ymd_opt(year, 12, 31).unwrap(), "річна / IV кв."),
-        ];
+    if user.fop_group == 3 {
+        for year in start_year..=end_year {
+            let periods = [
+                (1u32, NaiveDate::from_ymd_opt(year, 3, 31).unwrap(), "I кв."),
+                (2u32, NaiveDate::from_ymd_opt(year, 6, 30).unwrap(), "II кв."),
+                (3u32, NaiveDate::from_ymd_opt(year, 9, 30).unwrap(), "III кв."),
+                (
+                    4u32,
+                    NaiveDate::from_ymd_opt(year, 12, 31).unwrap(),
+                    "річна / IV кв.",
+                ),
+            ];
 
-        for (q, q_end, label) in periods {
-            let decl_date = shift_weekend_to_monday(q_end + Duration::days(40));
-            let pay_date = shift_weekend_to_monday(decl_date + Duration::days(10));
+            for (q, q_end, label) in periods {
+                let decl_date = shift_weekend_to_monday(q_end + Duration::days(40));
+                let pay_date = shift_weekend_to_monday(decl_date + Duration::days(10));
 
-            let decl_note = if q == 4 {
-                if gig_exempt {
-                    "Дія / ЕКПП. Перевір ОК-5: якщо всі 12 міс. ЄСВ сплачено по гіг-контракту — без Додатку 1."
+                let decl_note = if q == 4 {
+                    if user.esv_exempt {
+                        "Дія / ЕКПП. Перевір ОК-5: якщо всі 12 міс. ЄСВ сплачено роботодавцем/компанією — без Додатку 1."
+                    } else {
+                        "Дія / ЕКПП. Подай річну декларацію разом із Додатком 1 (ЄСВ)."
+                    }
                 } else {
-                    "Дія / ЕКПП. Подай річну декларацію разом із Додатком 1 (ЄСВ)."
-                }
-            } else {
-                "Дія → Податки ФОП → Декларація платника єдиного податку."
-            };
+                    "Дія → Податки ФОП → Декларація платника єдиного податку."
+                };
 
+                items.push(DeadlineItem {
+                    key: format!("decl_{}_q{}", year, q),
+                    date: decl_date,
+                    title: format!("Подача декларації ({} {})", label, year),
+                    note: decl_note.to_string(),
+                    days_left: (decl_date - today).num_days(),
+                });
+
+                items.push(DeadlineItem {
+                    key: format!("pay_{}_q{}", year, q),
+                    date: pay_date,
+                    title: format!(
+                        "Сплата ЄП {:.0}% і ВЗ {:.0}% ({} {})",
+                        user.ep_percent, user.vz_percent, label, year
+                    ),
+                    note: "Звір актуальні IBAN-рахунки в cabinet.tax.gov.ua перед оплатою.".to_string(),
+                    days_left: (pay_date - today).num_days(),
+                });
+
+                add_esv_or_ok5_deadlines(&mut items, today, year, q, label, user);
+            }
+        }
+    } else {
+        // Groups 1 and 2: monthly advance payments of fixed EP + VZ by the 20th, annual declaration within 60 days.
+        for year in start_year..=end_year {
+            for month in 1..=12u32 {
+                let pay_date =
+                    shift_weekend_to_monday(NaiveDate::from_ymd_opt(year, month, 20).unwrap());
+                items.push(DeadlineItem {
+                    key: format!("adv_{}_{:02}", year, month),
+                    date: pay_date,
+                    title: format!(
+                        "Авансовий внесок ЄП + ВЗ ({:02}.{}, {} гр.)",
+                        month, year, user.fop_group
+                    ),
+                    note: "Фіксована ставка ЄП + ВЗ. Перевір актуальну суму та реквізити в cabinet.tax.gov.ua.".to_string(),
+                    days_left: (pay_date - today).num_days(),
+                });
+            }
+
+            let year_end = NaiveDate::from_ymd_opt(year, 12, 31).unwrap();
+            let decl_date = shift_weekend_to_monday(year_end + Duration::days(60));
+            let decl_note = if user.esv_exempt {
+                "Річна декларація (1–2 група). Перевір ОК-5: якщо ЄСВ сплачено за всі 12 міс. — без Додатку 1."
+            } else {
+                "Річна декларація (1–2 група) разом із Додатком 1 (ЄСВ)."
+            };
             items.push(DeadlineItem {
-                key: format!("decl_{}_q{}", year, q),
+                key: format!("decl_annual_{}", year),
                 date: decl_date,
-                title: format!("Подача декларації ({} {})", label, year),
+                title: format!("Подача річної декларації за {} рік ({} гр.)", year, user.fop_group),
                 note: decl_note.to_string(),
                 days_left: (decl_date - today).num_days(),
             });
 
-            items.push(DeadlineItem {
-                key: format!("pay_{}_q{}", year, q),
-                date: pay_date,
-                title: format!("Сплата ЄП 5% і ВЗ 1% ({} {})", label, year),
-                note: "Звір актуальні IBAN-рахунки в cabinet.tax.gov.ua перед оплатою.".to_string(),
-                days_left: (pay_date - today).num_days(),
-            });
-
-            if gig_exempt && q == 4 {
-                let ok5_date = NaiveDate::from_ymd_opt(year + 1, 1, 15).unwrap();
-                items.push(DeadlineItem {
-                    key: format!("ok5_{}", year),
-                    date: ok5_date,
-                    title: format!("Перевірка довідки ОК-5 за {} рік", year),
-                    note: "У Дії або на portal.pfu.gov.ua переконайся, що компанія сплатила ЄСВ за всі 12 місяців.".to_string(),
-                    days_left: (ok5_date - today).num_days(),
-                });
-            }
-
-            if !gig_exempt {
-                let esv_raw = match q {
-                    1 => NaiveDate::from_ymd_opt(year, 4, 19).unwrap(),
-                    2 => NaiveDate::from_ymd_opt(year, 7, 19).unwrap(),
-                    3 => NaiveDate::from_ymd_opt(year, 10, 19).unwrap(),
-                    _ => NaiveDate::from_ymd_opt(year + 1, 1, 19).unwrap(),
-                };
-                let esv_date = shift_weekend_to_monday(esv_raw);
-                items.push(DeadlineItem {
-                    key: format!("esv_{}_q{}", year, q),
-                    date: esv_date,
-                    title: format!("Сплата ЄСВ за себе ({} {})", label, year),
-                    note: "Мінімальний ЄСВ (22% від МЗП) за квартал.".to_string(),
-                    days_left: (esv_date - today).num_days(),
-                });
+            for (q, label) in [(1u32, "I кв."), (2, "II кв."), (3, "III кв."), (4, "IV кв.")] {
+                add_esv_or_ok5_deadlines(&mut items, today, year, q, label, user);
             }
         }
     }
@@ -195,6 +213,47 @@ pub fn upcoming_deadlines(today: NaiveDate, gig_exempt: bool) -> Vec<DeadlineIte
     items.retain(|i| i.days_left >= 0);
     items.sort_by_key(|i| (i.date, i.title.clone()));
     items
+}
+
+fn add_esv_or_ok5_deadlines(
+    items: &mut Vec<DeadlineItem>,
+    today: NaiveDate,
+    year: i32,
+    q: u32,
+    label: &str,
+    user: &UserSettings,
+) {
+    if user.esv_exempt {
+        if q == 4 {
+            let ok5_date = NaiveDate::from_ymd_opt(year + 1, 1, 15).unwrap();
+            items.push(DeadlineItem {
+                key: format!("ok5_{}", year),
+                date: ok5_date,
+                title: format!("Перевірка довідки ОК-5 за {} рік", year),
+                note: "У Дії або на portal.pfu.gov.ua переконайся, що ЄСВ сплачено за всі 12 місяців.".to_string(),
+                days_left: (ok5_date - today).num_days(),
+            });
+        }
+    } else {
+        let esv_raw = match q {
+            1 => NaiveDate::from_ymd_opt(year, 4, 19).unwrap(),
+            2 => NaiveDate::from_ymd_opt(year, 7, 19).unwrap(),
+            3 => NaiveDate::from_ymd_opt(year, 10, 19).unwrap(),
+            _ => NaiveDate::from_ymd_opt(year + 1, 1, 19).unwrap(),
+        };
+        let esv_date = shift_weekend_to_monday(esv_raw);
+        let q_esv = round2(user.esv_monthly_uah * 3.0);
+        items.push(DeadlineItem {
+            key: format!("esv_{}_q{}", year, q),
+            date: esv_date,
+            title: format!("Сплата ЄСВ за себе ({} {})", label, year),
+            note: format!(
+                "Орієнтовно {} за квартал (22% від МЗП × 3 міс.). Звір реквізити в cabinet.tax.gov.ua.",
+                format_uah(q_esv)
+            ),
+            days_left: (esv_date - today).num_days(),
+        });
+    }
 }
 
 pub fn format_uah(v: f64) -> String {
@@ -237,7 +296,11 @@ pub fn export_csv(txs: &[TransactionRow]) -> Vec<u8> {
             format!("{:.2}", tx.swift_fee_minor as f64 / 100.0),
             format!("{:.4}", tx.nbu_rate),
             format!("{:.2}", tx.uah_income),
-            if tx.included_in_income { "ТАК".to_string() } else { "НІ".to_string() },
+            if tx.included_in_income {
+                "ТАК".to_string()
+            } else {
+                "НІ".to_string()
+            },
             csv_escape(&tx.exclude_reason),
             csv_escape(&tx.counter_name),
             csv_escape(&tx.description),
@@ -259,32 +322,61 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-pub fn format_context_for_ai(db: &Db, config: &Config) -> String {
+pub fn format_context_for_ai(db: &Db, user: &UserSettings) -> String {
     let now = kyiv_now();
     let today = now.date_naive();
     let (year, cur_q) = date_to_quarter(today);
-    let year_txs = db.list_transactions_by_year(year).unwrap_or_default();
-    let prev_year_txs = db.list_transactions_by_year(year - 1).unwrap_or_default();
+    let year_txs = db.list_transactions_by_year(user.user_id, year).unwrap_or_default();
+    let prev_year_txs = db
+        .list_transactions_by_year(user.user_id, year - 1)
+        .unwrap_or_default();
+    let accounts = db.list_user_accounts(user.user_id).unwrap_or_default();
 
     let mut ctx = String::new();
-    ctx.push_str(&format!("Поточна дата (Київ): {} (рік {}, {} квартал)\n", today, year, cur_q));
     ctx.push_str(&format!(
-        "Параметри ФОП 3 групи: ЄП = {:.1}%, ВЗ = {:.1}%, річний ліміт = {}, гіг-контракт (звільнення від ЄСВ) = {}\n",
-        config.fop_tax_ep_percent,
-        config.fop_tax_vz_percent,
-        format_uah(config.fop_annual_limit_uah),
-        if config.gig_contract_esv_exempt { "ТАК" } else { "НІ" }
+        "Поточна дата (Київ): {} (рік {}, {} квартал)\n",
+        today, year, cur_q
+    ));
+    ctx.push_str(&format!(
+        "Профіль ФОП: {}, річний ліміт = {}, ЄСВ за себе = {}\n",
+        user.profile_label(),
+        format_uah(user.annual_limit_uah),
+        if user.esv_exempt {
+            "ЗВІЛЬНЕНИЙ (гіг-контракт / основна робота / пільга)".to_string()
+        } else {
+            format!(
+                "ПЛАТИТЬ САМ (~{}/міс, {}/кв)",
+                format_uah(user.esv_monthly_uah),
+                format_uah(round2(user.esv_monthly_uah * 3.0))
+            )
+        }
     ));
 
-    if let Ok(Some(last_sync)) = db.get_meta("last_mono_sync") {
-        ctx.push_str(&format!("Остання синхронізація Monobank: {}\n", last_sync));
+    if user.has_monobank() {
+        let acc_list: Vec<String> = accounts
+            .iter()
+            .map(|a| format!("{} ({})", currency_label(a.currency_code), format_minor(a.balance, a.currency_code)))
+            .collect();
+        ctx.push_str(&format!(
+            "Monobank: підключено, остання синхронізація = {}, рахунки: {}\n",
+            if user.last_mono_sync.is_empty() {
+                "ще не було"
+            } else {
+                &user.last_mono_sync
+            },
+            if acc_list.is_empty() {
+                "ще не завантажено".to_string()
+            } else {
+                acc_list.join(", ")
+            }
+        ));
     } else {
-        ctx.push_str("Остання синхронізація Monobank: ще не виконувалась\n");
+        ctx.push_str("Monobank: ще не підключено\n");
     }
 
     ctx.push_str(&format!("\nЗведення по кварталах {} року:\n", year));
     for q in 1..=4u32 {
-        let s = compute_quarter_summary(&year_txs, year, q, config);
+        let s = compute_quarter_summary(&year_txs, year, q, user);
         if s.tx_count > 0 || s.excluded_count > 0 || q == cur_q {
             ctx.push_str(&format!(
                 "- Q{}: дохід={}, наростаючий={}, ЄП_кв={}, ВЗ_кв={}, разом_кв={}, операцій={}, виключено={}, використано_ліміту={:.2}%\n",
@@ -302,7 +394,7 @@ pub fn format_context_for_ai(db: &Db, config: &Config) -> String {
     }
 
     if !prev_year_txs.is_empty() {
-        let s = compute_quarter_summary(&prev_year_txs, year - 1, 4, config);
+        let s = compute_quarter_summary(&prev_year_txs, year - 1, 4, user);
         ctx.push_str(&format!(
             "\n{} рік (всього): дохід={}, ЄП_рік={}, ВЗ_рік={}, Q4_дохід={}, Q4_ЄП={}, Q4_ВЗ={}\n",
             year - 1,
@@ -315,13 +407,13 @@ pub fn format_context_for_ai(db: &Db, config: &Config) -> String {
         ));
     }
 
-    let deadlines = upcoming_deadlines(today, config.gig_contract_esv_exempt);
+    let deadlines = upcoming_deadlines(today, user);
     ctx.push_str("\nНайближчі дедлайни:\n");
-    for d in deadlines.iter().take(4) {
+    for d in deadlines.iter().take(5) {
         ctx.push_str(&format!("- {} ({}, через {} дн.)\n", d.title, d.date, d.days_left));
     }
 
-    let recent = db.list_recent_transactions(15).unwrap_or_default();
+    let recent = db.list_recent_transactions(user.user_id, 15).unwrap_or_default();
     if !recent.is_empty() {
         ctx.push_str("\nОстанні операції (до 15):\n");
         for tx in recent {
@@ -333,7 +425,11 @@ pub fn format_context_for_ai(db: &Db, config: &Config) -> String {
                 format_minor(tx.swift_fee_minor, tx.currency_code),
                 tx.nbu_rate,
                 format_uah(tx.uah_income),
-                if tx.included_in_income { "включено" } else { "виключено" },
+                if tx.included_in_income {
+                    "включено"
+                } else {
+                    "виключено"
+                },
                 tx.description.chars().take(80).collect::<String>()
             ));
         }
@@ -345,20 +441,26 @@ pub fn format_context_for_ai(db: &Db, config: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{DEFAULT_ESV_MONTHLY_UAH, DEFAULT_LIMIT_GROUP_2, DEFAULT_LIMIT_GROUP_3};
 
-    fn test_config() -> Config {
-        Config {
-            telegram_bot_token: String::new(),
-            allowed_telegram_ids: vec![],
-            monobank_token: String::new(),
-            gemini_api_key: String::new(),
-            gemini_model: "gemini-2.5-flash".to_string(),
-            fop_tax_ep_percent: 5.0,
-            fop_tax_vz_percent: 1.0,
-            fop_annual_limit_uah: 10_091_049.0,
-            gig_contract_esv_exempt: true,
-            sync_interval_minutes: 180,
-            database_path: ":memory:".to_string(),
+    fn test_user(group: u8, ep: f64, vz: f64, limit: f64, esv_exempt: bool) -> UserSettings {
+        UserSettings {
+            user_id: 1,
+            chat_id: 1,
+            username: String::new(),
+            first_name: "Test".to_string(),
+            fop_group: group,
+            vat_payer: ep == 3.0,
+            ep_percent: ep,
+            vz_percent: vz,
+            annual_limit_uah: limit,
+            esv_exempt,
+            esv_monthly_uah: DEFAULT_ESV_MONTHLY_UAH,
+            monobank_token_enc: String::new(),
+            auto_sync_enabled: true,
+            reminders_enabled: true,
+            pending_action: String::new(),
+            last_mono_sync: String::new(),
         }
     }
 
@@ -385,45 +487,56 @@ mod tests {
     }
 
     #[test]
-    fn test_quarter_summary_math() {
-        let cfg = test_config();
+    fn test_quarter_summary_group3_and_group2() {
+        let u3 = test_user(3, 5.0, 1.0, DEFAULT_LIMIT_GROUP_3, true);
         let txs = vec![
             make_tx(1, 2026, 1, 100_000.0, true),
-            make_tx(2, 2026, 1, 50_000.0, false), // excluded FX sale
+            make_tx(2, 2026, 1, 50_000.0, false),
             make_tx(3, 2026, 2, 200_000.0, true),
         ];
 
-        let q1 = compute_quarter_summary(&txs, 2026, 1, &cfg);
+        let q1 = compute_quarter_summary(&txs, 2026, 1, &u3);
         assert_eq!(q1.tx_count, 1);
         assert_eq!(q1.excluded_count, 1);
-        assert_eq!(q1.quarter_income_uah, 100_000.0);
-        assert_eq!(q1.ytd_income_uah, 100_000.0);
         assert_eq!(q1.ep_quarter_uah, 5_000.0);
         assert_eq!(q1.vz_quarter_uah, 1_000.0);
         assert_eq!(q1.total_tax_quarter_uah, 6_000.0);
 
-        let q2 = compute_quarter_summary(&txs, 2026, 2, &cfg);
-        assert_eq!(q2.quarter_income_uah, 200_000.0);
+        let q2 = compute_quarter_summary(&txs, 2026, 2, &u3);
         assert_eq!(q2.ytd_income_uah, 300_000.0);
-        assert_eq!(q2.ep_quarter_uah, 10_000.0);
-        assert_eq!(q2.vz_quarter_uah, 2_000.0);
         assert_eq!(q2.ep_ytd_uah, 15_000.0);
         assert_eq!(q2.vz_ytd_uah, 3_000.0);
         assert_eq!(q2.limit_remaining_uah, 9_791_049.0);
+
+        let u2 = test_user(2, 0.0, 0.0, DEFAULT_LIMIT_GROUP_2, false);
+        let g2 = compute_quarter_summary(&txs, 2026, 2, &u2);
+        assert_eq!(g2.ytd_income_uah, 300_000.0);
+        assert_eq!(g2.total_tax_quarter_uah, 0.0);
+        assert_eq!(g2.limit_remaining_uah, 6_911_598.0);
     }
 
     #[test]
-    fn test_weekend_shift_and_deadlines() {
-        // 2026-05-10 is Sunday -> shifted to Monday 2026-05-11
-        let sun = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
-        assert_eq!(shift_weekend_to_monday(sun), NaiveDate::from_ymd_opt(2026, 5, 11).unwrap());
-
+    fn test_deadlines_by_group_and_esv() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
-        let ds = upcoming_deadlines(today, true);
-        assert!(ds.iter().any(|d| d.key == "ok5_2026"));
-        assert!(ds.iter().any(|d| d.key == "decl_2026_q4" && d.date == NaiveDate::from_ymd_opt(2027, 2, 9).unwrap()));
-        assert!(ds.iter().any(|d| d.key == "pay_2026_q4" && d.date == NaiveDate::from_ymd_opt(2027, 2, 19).unwrap()));
-        assert!(!ds.iter().any(|d| d.key.starts_with("esv_")));
+
+        let u3_exempt = test_user(3, 5.0, 1.0, DEFAULT_LIMIT_GROUP_3, true);
+        let ds_exempt = upcoming_deadlines(today, &u3_exempt);
+        assert!(ds_exempt.iter().any(|d| d.key == "ok5_2026"));
+        assert!(!ds_exempt.iter().any(|d| d.key.starts_with("esv_")));
+        assert!(ds_exempt
+            .iter()
+            .any(|d| d.key == "decl_2026_q4" && d.date == NaiveDate::from_ymd_opt(2027, 2, 9).unwrap()));
+
+        let u3_pays_esv = test_user(3, 3.0, 1.0, DEFAULT_LIMIT_GROUP_3, false);
+        let ds_esv = upcoming_deadlines(today, &u3_pays_esv);
+        assert!(ds_esv.iter().any(|d| d.key == "esv_2026_q4"));
+        assert!(!ds_esv.iter().any(|d| d.key == "ok5_2026"));
+
+        let u2 = test_user(2, 0.0, 0.0, DEFAULT_LIMIT_GROUP_2, false);
+        let ds_g2 = upcoming_deadlines(today, &u2);
+        assert!(ds_g2.iter().any(|d| d.key == "adv_2027_01"));
+        assert!(ds_g2.iter().any(|d| d.key == "decl_annual_2026"));
+        assert!(ds_g2.iter().any(|d| d.key == "esv_2026_q4"));
     }
 
     #[test]

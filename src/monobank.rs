@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{NaiveDate, TimeZone, Utc};
 use chrono_tz::Europe::Kyiv;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -15,10 +16,10 @@ const MONO_MIN_INTERVAL: Duration = Duration::from_secs(61);
 const CHUNK_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone)]
-pub struct MonobankClient {
+pub struct MonobankService {
     http: reqwest::Client,
-    token: String,
-    last_call: Arc<Mutex<Option<Instant>>>,
+    per_user_last_call: Arc<Mutex<HashMap<i64, Instant>>>,
+    per_user_sync_lock: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,7 +28,7 @@ struct ClientInfoResponse {
     accounts: Vec<MonoAccount>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MonoAccount {
     pub id: String,
@@ -61,39 +62,63 @@ pub struct SyncSummary {
     pub chunks_processed: usize,
 }
 
-impl MonobankClient {
-    pub fn new(token: String) -> Result<Self> {
+impl MonobankService {
+    pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent("fop-bot/0.1")
+            .user_agent("fop-bot/0.2")
             .build()?;
         Ok(Self {
             http,
-            token,
-            last_call: Arc::new(Mutex::new(None)),
+            per_user_last_call: Arc::new(Mutex::new(HashMap::new())),
+            per_user_sync_lock: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    async fn wait_rate_limit(&self) {
-        let mut last = self.last_call.lock().await;
-        if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < MONO_MIN_INTERVAL {
-                let sleep_for = MONO_MIN_INTERVAL - elapsed;
-                info!("Monobank rate limit: waiting {:.1}s", sleep_for.as_secs_f64());
-                tokio::time::sleep(sleep_for).await;
-            }
-        }
-        *last = Some(Instant::now());
+    pub async fn get_user_sync_lock(&self, user_id: i64) -> Arc<Mutex<()>> {
+        let mut map = self.per_user_sync_lock.lock().await;
+        map.entry(user_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
-    async fn get_json_with_retry(&self, url: &str) -> Result<String> {
+    async fn wait_rate_limit(&self, user_id: i64) {
+        let sleep_dur = {
+            let mut map = self.per_user_last_call.lock().await;
+            let now = Instant::now();
+            if let Some(prev) = map.get(&user_id).copied() {
+                let elapsed = prev.elapsed();
+                if elapsed < MONO_MIN_INTERVAL {
+                    let wait = MONO_MIN_INTERVAL - elapsed;
+                    map.insert(user_id, now + wait);
+                    Some(wait)
+                } else {
+                    map.insert(user_id, now);
+                    None
+                }
+            } else {
+                map.insert(user_id, now);
+                None
+            }
+        };
+
+        if let Some(d) = sleep_dur {
+            info!(
+                "Monobank rate limit (user_id={}): waiting {:.1}s",
+                user_id,
+                d.as_secs_f64()
+            );
+            tokio::time::sleep(d).await;
+        }
+    }
+
+    async fn get_json_with_retry(&self, user_id: i64, token: &str, url: &str) -> Result<String> {
         for attempt in 0..2 {
-            self.wait_rate_limit().await;
+            self.wait_rate_limit(user_id).await;
             let resp = self
                 .http
                 .get(url)
-                .header("X-Token", &self.token)
+                .header("X-Token", token)
                 .send()
                 .await
                 .with_context(|| format!("Monobank request failed: {}", url))?;
@@ -106,7 +131,10 @@ impl MonobankClient {
             }
 
             if status.as_u16() == 429 && attempt == 0 {
-                warn!("Monobank returned 429 Too Many Requests; waiting 62s before retry");
+                warn!(
+                    "Monobank 429 for user_id={}; waiting 62s before retry",
+                    user_id
+                );
                 tokio::time::sleep(Duration::from_secs(62)).await;
                 continue;
             }
@@ -117,9 +145,45 @@ impl MonobankClient {
         Err(anyhow!("Monobank API failed after retry"))
     }
 
-    pub async fn fetch_fop_accounts(&self) -> Result<Vec<MonoAccount>> {
+    /// Validates a Monobank token by querying `/personal/client-info` without waiting
+    /// on the previous statement rate-limit window (still updates timestamp).
+    pub async fn validate_and_fetch_fop_accounts(
+        &self,
+        user_id: i64,
+        token: &str,
+    ) -> Result<Vec<MonoAccount>> {
+        let resp = self
+            .http
+            .get("https://api.monobank.ua/personal/client-info")
+            .header("X-Token", token)
+            .send()
+            .await
+            .context("Не вдалося звернутися до api.monobank.ua")?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Monobank відхилив токен (HTTP {}): {}", status, body));
+        }
+
+        {
+            let mut map = self.per_user_last_call.lock().await;
+            map.insert(user_id, Instant::now());
+        }
+
+        let info: ClientInfoResponse =
+            serde_json::from_str(&body).context("Failed to parse Monobank client-info JSON")?;
+        let fop_accounts: Vec<MonoAccount> = info
+            .accounts
+            .into_iter()
+            .filter(|a| a.account_type.eq_ignore_ascii_case("fop"))
+            .collect();
+        Ok(fop_accounts)
+    }
+
+    pub async fn fetch_fop_accounts(&self, user_id: i64, token: &str) -> Result<Vec<MonoAccount>> {
         let body = self
-            .get_json_with_retry("https://api.monobank.ua/personal/client-info")
+            .get_json_with_retry(user_id, token, "https://api.monobank.ua/personal/client-info")
             .await?;
         let info: ClientInfoResponse =
             serde_json::from_str(&body).context("Failed to parse Monobank client-info JSON")?;
@@ -133,6 +197,8 @@ impl MonobankClient {
 
     pub async fn fetch_statement(
         &self,
+        user_id: i64,
+        token: &str,
         account_id: &str,
         from_unix: i64,
         to_unix: i64,
@@ -145,7 +211,7 @@ impl MonobankClient {
                 "https://api.monobank.ua/personal/statement/{}/{}/{}",
                 account_id, from_unix, current_to
             );
-            let body = self.get_json_with_retry(&url).await?;
+            let body = self.get_json_with_retry(user_id, token, &url).await?;
             let batch: Vec<MonoStatementItem> =
                 serde_json::from_str(&body).context("Failed to parse Monobank statement JSON")?;
             let batch_len = batch.len();
@@ -168,6 +234,8 @@ impl MonobankClient {
 
     pub async fn sync_range<F>(
         &self,
+        user_id: i64,
+        token: &str,
         db: &Db,
         nbu: &NbuClient,
         from_unix: i64,
@@ -177,20 +245,23 @@ impl MonobankClient {
     where
         F: FnMut(String),
     {
-        let accounts = self.fetch_fop_accounts().await?;
+        let accounts = self.fetch_fop_accounts(user_id, token).await?;
         let mut summary = SyncSummary {
             accounts_found: accounts.len(),
             ..Default::default()
         };
 
         for acc in &accounts {
-            db.upsert_account(&AccountRow {
-                id: acc.id.clone(),
-                iban: acc.iban.clone(),
-                currency_code: acc.currency_code,
-                account_type: acc.account_type.clone(),
-                balance: acc.balance,
-            })?;
+            db.upsert_account(
+                user_id,
+                &AccountRow {
+                    id: acc.id.clone(),
+                    iban: acc.iban.clone(),
+                    currency_code: acc.currency_code,
+                    account_type: acc.account_type.clone(),
+                    balance: acc.balance,
+                },
+            )?;
         }
 
         if accounts.is_empty() {
@@ -198,7 +269,6 @@ impl MonobankClient {
             return Ok(summary);
         }
 
-        // Build chunks of max 30 days
         let mut chunks = Vec::new();
         let mut start = from_unix;
         while start < to_unix {
@@ -226,7 +296,9 @@ impl MonobankClient {
                     ));
                 }
 
-                let items = self.fetch_statement(&acc.id, chunk_from, chunk_to).await?;
+                let items = self
+                    .fetch_statement(user_id, token, &acc.id, chunk_from, chunk_to)
+                    .await?;
                 summary.chunks_processed += 1;
 
                 for item in items {
@@ -264,7 +336,7 @@ impl MonobankClient {
                         source: "monobank".to_string(),
                     };
 
-                    if let Some(inserted) = db.insert_transaction_if_new(&new_tx)? {
+                    if let Some(inserted) = db.insert_transaction_if_new(user_id, &new_tx)? {
                         summary.new_transactions.push(inserted);
                     } else {
                         summary.skipped_existing += 1;
@@ -273,8 +345,11 @@ impl MonobankClient {
             }
         }
 
-        let now_str = Utc::now().with_timezone(&Kyiv).format("%Y-%m-%d %H:%M").to_string();
-        db.set_meta("last_mono_sync", &now_str)?;
+        let now_str = Utc::now()
+            .with_timezone(&Kyiv)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        db.set_last_mono_sync(user_id, &now_str)?;
 
         Ok(summary)
     }
@@ -326,7 +401,11 @@ mod tests {
 
     #[test]
     fn test_should_auto_exclude_fx_sale_uah() {
-        let r = should_auto_exclude(980, "Гривнєвий еквівалент від продажу валюти USD", "АТ Універсал Банк");
+        let r = should_auto_exclude(
+            980,
+            "Гривнєвий еквівалент від продажу валюти USD",
+            "АТ Універсал Банк",
+        );
         assert!(r.is_some());
     }
 
@@ -338,7 +417,11 @@ mod tests {
 
     #[test]
     fn test_should_include_client_payment_uah() {
-        let r = should_auto_exclude(980, "Оплата за послуги розробки ПЗ згідно інвойсу №12", "ТОВ Клієнт");
+        let r = should_auto_exclude(
+            980,
+            "Оплата за послуги розробки ПЗ згідно інвойсу №12",
+            "ТОВ Клієнт",
+        );
         assert!(r.is_none());
     }
 
@@ -350,8 +433,10 @@ mod tests {
 
     #[test]
     fn test_unix_to_kyiv_date_boundary() {
-        // 2026-03-31T22:30:00Z == 2026-04-01T01:30:00+03:00 (EEST in Kyiv, Q2!)
-        let ts = Utc.with_ymd_and_hms(2026, 3, 31, 22, 30, 0).unwrap().timestamp();
+        let ts = Utc
+            .with_ymd_and_hms(2026, 3, 31, 22, 30, 0)
+            .unwrap()
+            .timestamp();
         let d = unix_to_kyiv_date(ts);
         assert_eq!(d, NaiveDate::from_ymd_opt(2026, 4, 1).unwrap());
         assert_eq!(date_to_quarter(d), (2026, 2));

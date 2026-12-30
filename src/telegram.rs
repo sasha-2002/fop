@@ -22,10 +22,20 @@ struct ApiResponse<T> {
 pub struct Update {
     pub update_id: i64,
     pub message: Option<Message>,
+    pub callback_query: Option<CallbackQuery>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct CallbackQuery {
+    pub id: String,
+    pub from: User,
+    pub message: Option<Message>,
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Message {
+    pub message_id: i64,
     pub chat: Chat,
     pub from: Option<User>,
     pub text: Option<String>,
@@ -39,6 +49,10 @@ pub struct Chat {
 #[derive(Debug, Deserialize, Clone)]
 pub struct User {
     pub id: i64,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub first_name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -51,7 +65,7 @@ impl TelegramClient {
     pub fn new(token: String) -> Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
-            .user_agent("fop-bot/0.1")
+            .user_agent("fop-bot/0.2")
             .build()?;
         let base_url = format!("https://api.telegram.org/bot{}", token);
         Ok(Self { http, base_url })
@@ -62,7 +76,7 @@ impl TelegramClient {
         let payload = json!({
             "offset": offset,
             "timeout": timeout_secs,
-            "allowed_updates": ["message"]
+            "allowed_updates": ["message", "callback_query"]
         });
 
         let resp = self
@@ -106,7 +120,8 @@ impl TelegramClient {
             } else {
                 None
             };
-            self.send_single_message(chat_id, chunk, parse_mode, markup).await?;
+            self.send_single_message(chat_id, chunk, parse_mode, markup)
+                .await?;
         }
         Ok(())
     }
@@ -139,7 +154,6 @@ impl TelegramClient {
             return Ok(());
         }
 
-        // Fallback to plain text if HTML entity parsing failed
         if parse_mode.is_some() && status.as_u16() == 400 {
             warn!("Telegram HTML send failed ({}), retrying as plain text", body);
             let mut plain = json!({
@@ -159,6 +173,70 @@ impl TelegramClient {
         }
 
         Err(anyhow!("Telegram sendMessage HTTP {}: {}", status, body))
+    }
+
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<serde_json::Value>,
+    ) -> Result<()> {
+        let url = format!("{}/editMessageText", self.base_url);
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": true
+        });
+        if let Some(pm) = parse_mode {
+            payload["parse_mode"] = json!(pm);
+        }
+        if let Some(rm) = reply_markup {
+            payload["reply_markup"] = rm;
+        }
+
+        let resp = self.http.post(&url).json(&payload).send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 400 && body.contains("message is not modified") {
+            return Ok(());
+        }
+        Err(anyhow!("Telegram editMessageText HTTP {}: {}", status, body))
+    }
+
+    pub async fn answer_callback_query(&self, callback_query_id: &str, text: Option<&str>) {
+        let url = format!("{}/answerCallbackQuery", self.base_url);
+        let mut payload = json!({ "callback_query_id": callback_query_id });
+        if let Some(t) = text {
+            payload["text"] = json!(t);
+        }
+        let _ = self.http.post(&url).json(&payload).send().await;
+    }
+
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) {
+        let url = format!("{}/deleteMessage", self.base_url);
+        match self
+            .http
+            .post(&url)
+            .json(&json!({ "chat_id": chat_id, "message_id": message_id }))
+            .send()
+            .await
+        {
+            Ok(resp) if !resp.status().is_success() => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                warn!("deleteMessage HTTP {}: {}", status, body);
+            }
+            Err(e) => {
+                warn!("deleteMessage failed: {}", e);
+            }
+            _ => {}
+        }
     }
 
     pub async fn send_document(
@@ -225,7 +303,7 @@ pub fn main_keyboard() -> serde_json::Value {
         "keyboard": [
             ["📊 Статус", "🔄 Синхр. Mono"],
             ["📝 Декларація", "📅 Дедлайни"],
-            ["📋 Операції", "📥 CSV"]
+            ["📋 Операції", "⚙️ Налаштування"]
         ],
         "resize_keyboard": true,
         "is_persistent": true

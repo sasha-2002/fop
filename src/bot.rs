@@ -1,34 +1,42 @@
 use chrono::{NaiveDate, TimeZone, Utc};
 use chrono_tz::Europe::Kyiv;
+use serde_json::json;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::config::Config;
-use crate::db::{Db, NewTransaction};
+use crate::crypto::TokenCipher;
+use crate::db::{
+    Db, NewTransaction, UserSettings, DEFAULT_LIMIT_GROUP_1, DEFAULT_LIMIT_GROUP_2,
+    DEFAULT_LIMIT_GROUP_3,
+};
 use crate::gemini::GeminiClient;
-use crate::monobank::MonobankClient;
+use crate::monobank::MonobankService;
 use crate::nbu::{currency_label, parse_currency_code, NbuClient};
 use crate::tax::{
     compute_quarter_summary, date_to_quarter, export_csv, format_context_for_ai, format_minor,
     format_uah, kyiv_now, round2, upcoming_deadlines,
 };
-use crate::telegram::{escape_html, main_keyboard, BotCommand, Message, TelegramClient};
+use crate::telegram::{
+    escape_html, main_keyboard, BotCommand, CallbackQuery, Message, TelegramClient,
+};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
     pub db: Db,
     pub nbu: NbuClient,
-    pub mono: Option<MonobankClient>,
+    pub mono: MonobankService,
+    pub cipher: TokenCipher,
     pub gemini: Option<GeminiClient>,
     pub tg: TelegramClient,
-    pub sync_lock: Arc<Mutex<()>>,
 }
 
 pub fn bot_commands() -> Vec<BotCommand> {
     vec![
-        BotCommand { command: "status".into(), description: "Зведення за квартал, податки й ліміт".into() },
+        BotCommand { command: "start".into(), description: "Почати роботу та налаштувати ФОП".into() },
+        BotCommand { command: "status".into(), description: "Зведення, податки й ліміт".into() },
+        BotCommand { command: "settings".into(), description: "Налаштування (Monobank, група, ЄСВ)".into() },
         BotCommand { command: "sync".into(), description: "Синхронізувати останні 30 днів із Monobank".into() },
         BotCommand { command: "sync_year".into(), description: "Завантажити весь рік із Monobank".into() },
         BotCommand { command: "declaration".into(), description: "Цифри для декларації в Дії / ЕКПП".into() },
@@ -44,30 +52,81 @@ pub fn bot_commands() -> Vec<BotCommand> {
     ]
 }
 
+fn is_allowed(config: &Config, user_id: i64) -> bool {
+    config.allowed_telegram_ids.is_empty() || config.allowed_telegram_ids.contains(&user_id)
+}
+
 pub async fn handle_message(state: Arc<AppState>, msg: Message) {
     let chat_id = msg.chat.id;
-    let user_id = msg.from.as_ref().map(|u| u.id).unwrap_or(chat_id);
+    let message_id = msg.message_id;
+    let (user_id, username, first_name) = match msg.from.as_ref() {
+        Some(u) => (
+            u.id,
+            u.username.as_deref().unwrap_or(""),
+            u.first_name.as_str(),
+        ),
+        None => (chat_id, "", ""),
+    };
+
+    if !is_allowed(&state.config, user_id) {
+        warn!("Unauthorized Telegram access attempt from user_id={}", user_id);
+        return;
+    }
+
     let raw_text = msg.text.unwrap_or_default().trim().to_string();
     if raw_text.is_empty() {
         return;
     }
 
-    // Access control
-    if state.config.allowed_telegram_ids.is_empty() {
-        let text = format!(
-            "🔐 <b>Доступ ще не налаштовано</b>\n\n\
-            Твій числовий Telegram ID: <code>{}</code>\n\n\
-            Додай його в <code>/var/www/fop-bot/.env</code>:\n\
-            <code>ALLOWED_TELEGRAM_IDS={}</code>\n\
-            і перезапусти сервіс: <code>sudo systemctl restart fop-bot</code>",
-            user_id, user_id
-        );
-        let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+    let (user, _is_new) = match state
+        .db
+        .get_or_create_user(user_id, chat_id, username, first_name)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            error!("DB get_or_create_user failed: {:#}", e);
+            send_err(&state, chat_id, "Тимчасова помилка бази даних.").await;
+            return;
+        }
+    };
+
+    // Handle pending stateful inputs first (e.g. Monobank token or custom limit)
+    if user.pending_action == "awaiting_mono_token" {
+        // Delete user's token message from chat immediately for security
+        state.tg.delete_message(chat_id, message_id).await;
+
+        if raw_text.eq_ignore_ascii_case("/cancel") {
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(
+                    chat_id,
+                    "Підключення Monobank скасовано.",
+                    None,
+                    Some(main_keyboard()),
+                )
+                .await;
+            return;
+        }
+        handle_mono_token_input(&state, &user, &raw_text).await;
         return;
     }
 
-    if !state.config.allowed_telegram_ids.contains(&user_id) {
-        warn!("Unauthorized Telegram access attempt from user_id={}", user_id);
+    if user.pending_action == "awaiting_custom_limit" {
+        if raw_text.eq_ignore_ascii_case("/cancel") {
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(
+                    chat_id,
+                    "Зміну ліміту скасовано.",
+                    None,
+                    Some(main_keyboard()),
+                )
+                .await;
+            return;
+        }
+        handle_custom_limit_input(&state, &user, &raw_text).await;
         return;
     }
 
@@ -78,7 +137,7 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         "📝 Декларація" => "/declaration".to_string(),
         "📅 Дедлайни" => "/deadlines".to_string(),
         "📋 Операції" => "/txs".to_string(),
-        "📥 CSV" => "/export".to_string(),
+        "⚙️ Налаштування" => "/settings".to_string(),
         other => other.to_string(),
     };
 
@@ -89,19 +148,29 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         let args: Vec<&str> = parts.collect();
 
         match cmd.as_str() {
-            "/start" | "/help" => cmd_help(&state, chat_id).await,
-            "/status" => cmd_status(&state, chat_id).await,
-            "/quarter" => cmd_quarter(&state, chat_id, &args).await,
-            "/declaration" => cmd_declaration(&state, chat_id, &args).await,
-            "/sync" => cmd_sync(&state, chat_id).await,
-            "/sync_year" => cmd_sync_year(state.clone(), chat_id, &args).await,
-            "/txs" => cmd_txs(&state, chat_id, &args).await,
-            "/toggle" => cmd_toggle(&state, chat_id, &args).await,
-            "/fee" => cmd_fee(&state, chat_id, &args).await,
-            "/add" => cmd_add(&state, chat_id, &args).await,
-            "/export" => cmd_export(&state, chat_id, &args).await,
-            "/deadlines" => cmd_deadlines(&state, chat_id).await,
-            "/clear" => cmd_clear(&state, chat_id).await,
+            "/start" => cmd_start(&state, &user).await,
+            "/help" => cmd_help(&state, chat_id).await,
+            "/settings" => send_settings_message(&state, &user, None).await,
+            "/status" => cmd_status(&state, &user).await,
+            "/quarter" => cmd_quarter(&state, &user, &args).await,
+            "/declaration" => cmd_declaration(&state, &user, &args).await,
+            "/sync" => cmd_sync(state.clone(), user).await,
+            "/sync_year" => cmd_sync_year(state.clone(), user, &args).await,
+            "/txs" => cmd_txs(&state, &user, &args).await,
+            "/toggle" => cmd_toggle(&state, &user, &args).await,
+            "/fee" => cmd_fee(&state, &user, &args).await,
+            "/add" => cmd_add(&state, &user, &args).await,
+            "/export" => cmd_export(&state, &user, &args).await,
+            "/deadlines" => cmd_deadlines(&state, &user).await,
+            "/clear" => cmd_clear(&state, &user).await,
+            "/cancel" => {
+                let _ = state.db.set_pending_action(user_id, "");
+                let _ = state
+                    .tg
+                    .send_message(chat_id, "Активну дію скасовано.", None, Some(main_keyboard()))
+                    .await;
+            }
+            "/admin_stats" => cmd_admin_stats(&state, &user).await,
             _ => {
                 let _ = state
                     .tg
@@ -115,14 +184,249 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             }
         }
     } else {
-        handle_ai_chat(&state, chat_id, &text).await;
+        handle_ai_chat(&state, &user, &text).await;
     }
 }
 
+pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
+    let user_id = cb.from.id;
+    let username = cb.from.username.as_deref().unwrap_or("");
+    let first_name = cb.from.first_name.as_str();
+    let Some(msg) = cb.message.as_ref() else {
+        state.tg.answer_callback_query(&cb.id, None).await;
+        return;
+    };
+    let chat_id = msg.chat.id;
+    let message_id = msg.message_id;
+    let data = cb.data.unwrap_or_default();
+
+    if !is_allowed(&state.config, user_id) {
+        state.tg.answer_callback_query(&cb.id, Some("Доступ обмежено")).await;
+        return;
+    }
+
+    let (user, _) = match state
+        .db
+        .get_or_create_user(user_id, chat_id, username, first_name)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            error!("DB error in callback: {:#}", e);
+            state.tg.answer_callback_query(&cb.id, Some("Помилка БД")).await;
+            return;
+        }
+    };
+
+    state.tg.answer_callback_query(&cb.id, None).await;
+
+    match data.as_str() {
+        "cb:settings" => {
+            let _ = state.db.set_pending_action(user_id, "");
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:help" => {
+            cmd_help(&state, chat_id).await;
+        }
+        "cb:group_menu" => {
+            send_group_menu(&state, &user, message_id).await;
+        }
+        "cb:set_group:3_5" => {
+            let _ = state
+                .db
+                .set_fop_profile(user_id, 3, false, 5.0, 1.0, DEFAULT_LIMIT_GROUP_3);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:set_group:3_3" => {
+            let _ = state
+                .db
+                .set_fop_profile(user_id, 3, true, 3.0, 1.0, DEFAULT_LIMIT_GROUP_3);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:set_group:2" => {
+            let _ = state
+                .db
+                .set_fop_profile(user_id, 2, false, 0.0, 0.0, DEFAULT_LIMIT_GROUP_2);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:set_group:1" => {
+            let _ = state
+                .db
+                .set_fop_profile(user_id, 1, false, 0.0, 0.0, DEFAULT_LIMIT_GROUP_1);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:esv_menu" => {
+            send_esv_menu(&state, &user, message_id).await;
+        }
+        "cb:set_esv:0" => {
+            let _ = state.db.set_esv_exempt(user_id, false);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:set_esv:1" => {
+            let _ = state.db.set_esv_exempt(user_id, true);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:mono_menu" => {
+            send_mono_menu(&state, &user, message_id).await;
+        }
+        "cb:mono_connect_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "awaiting_mono_token");
+            let text = "<b>🏦 Підключення Monobank</b>\n\n\
+                1. Відкрий https://api.monobank.ua/ та підтвердь вхід у додатку Monobank.\n\
+                2. Натисни <b>«Активувати»</b> і скопіюй персональний токен.\n\
+                3. Надішли цей токен мені наступним повідомленням.\n\n\
+                🔒 <b>Безпека:</b> я <b>одразу видалю твоє повідомлення</b> з чату і збережу токен у базі зашифрованим (AES-256-GCM). Ти можеш відключити його будь-коли в налаштуваннях.";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:cancel_action" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:mono_disconnect" => {
+            let _ = state.db.clear_monobank_connection(user_id);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_mono_menu(&state, &fresh, message_id).await;
+            }
+        }
+        "cb:limit_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "awaiting_custom_limit");
+            let text = format!(
+                "<b>📏 Річний ліміт доходу</b>\n\n\
+                Поточне значення: <b>{}</b>\n\n\
+                Надішли нове значення у гривнях (наприклад: <code>10091049</code>).",
+                format_uah(user.annual_limit_uah)
+            );
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:cancel_action" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, &text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:toggle_autosync" => {
+            let _ = state.db.set_auto_sync(user_id, !user.auto_sync_enabled);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:toggle_reminders" => {
+            let _ = state.db.set_reminders(user_id, !user.reminders_enabled);
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        "cb:export_csv" => {
+            cmd_export(&state, &user, &[]).await;
+        }
+        "cb:sync_30" => {
+            cmd_sync(state.clone(), user).await;
+        }
+        "cb:sync_year" => {
+            let y_str = kyiv_now().date_naive().format("%Y").to_string();
+            cmd_sync_year(state.clone(), user, &[y_str.as_str()]).await;
+        }
+        "cb:reset_confirm" => {
+            let text = "<b>⚠️ Підтвердження очищення</b>\n\n\
+                Ти впевнений, що хочеш видалити всі свої операції, рахунки, токен Monobank та історію AI-чату? Цю дію неможливо скасувати.";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "🗑 Так, видалити мої дані", "callback_data": "cb:reset_execute" }],
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:settings" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:reset_execute" => {
+            let _ = state.db.delete_user_financial_data(user_id);
+            let text = "✅ Усі твої фінансові дані, підключення Monobank та історію AI-чату видалено.";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "⚙️ Відкрити налаштування", "callback_data": "cb:settings" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:cancel_action" => {
+            let _ = state.db.set_pending_action(user_id, "");
+            if let Ok(Some(fresh)) = state.db.get_user(user_id) {
+                send_settings_message(&state, &fresh, Some(message_id)).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn cmd_start(state: &AppState, user: &UserSettings) {
+    let welcome = "<b>🤖 Вітаю! Я — твій персональний AI-бухгалтер для ФОП</b>\n\n\
+        Підтримую 1, 2 та 3 групу ФОП:\n\
+        • Автосинхронізація ФОП-рахунків <b>Monobank</b> (USD / EUR / UAH)\n\
+        • Автоматичний курс НБУ на дату зарахування валюти\n\
+        • Захист від подвійного обліку продажу валюти\n\
+        • Розрахунок ЄП, ВЗ, залишку річного ліміту та даних для декларації\n\
+        • Нагадування про дедлайни та перевірку ОК-5\n\
+        • AI-чат (Gemini), який знає твої реальні цифри\n\n\
+        🔒 Дані кожного користувача ізольовані, а токени Monobank шифруються AES-256.";
+
+    let _ = state
+        .tg
+        .send_message(user.chat_id, welcome, Some("HTML"), Some(main_keyboard()))
+        .await;
+
+    let setup_text = if user.has_monobank() {
+        format!(
+            "<b>Твій профіль:</b> {}\nMonobank: ✅ підключено\n\nМожеш відкрити налаштування або натиснути <b>📊 Статус</b>.",
+            escape_html(&user.profile_label())
+        )
+    } else {
+        "<b>Швидке налаштування (1 хвилина):</b>\n\
+        1. Обери свою групу ФОП, ставку і статус ЄСВ.\n\
+        2. Підключи Monobank прямо тут у чаті (або додавай доходи вручну через /add)."
+            .to_string()
+    };
+
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "🏦 Підключити Monobank", "callback_data": "cb:mono_menu" }],
+            [{ "text": "⚙️ Налаштувати ФОП (група, ставка, ЄСВ)", "callback_data": "cb:settings" }],
+            [{ "text": "❓ Як це працює", "callback_data": "cb:help" }]
+        ]
+    });
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &setup_text, Some("HTML"), Some(markup))
+        .await;
+}
+
 async fn cmd_help(state: &AppState, chat_id: i64) {
-    let text = "<b>🤖 AI-бухгалтер ФОП 3 групи</b>\n\n\
-        <b>Основні команди:</b>\n\
-        /status — поточний квартал, податки й ліміт\n\
+    let text = "<b>📖 Довідка по командах</b>\n\n\
+        /settings — налаштування (Monobank, група ФОП, ЄСВ, ліміт, сповіщення)\n\
+        /status — поточний період, податки й ліміт\n\
         /quarter [рік] [1-4] — звіт за квартал\n\
         /declaration [рік] [1-4] — цифри для Дії / ЕКПП\n\
         /sync — синхронізація Monobank за 30 днів\n\
@@ -131,10 +435,10 @@ async fn cmd_help(state: &AppState, chat_id: i64) {
         /toggle &lt;ID&gt; — включити/виключити операцію\n\
         /fee &lt;ID&gt; &lt;сума&gt; — додати SWIFT-комісію у валюті платежу\n\
         /add &lt;YYYY-MM-DD&gt; &lt;сума&gt; &lt;USD|EUR|UAH&gt; [коментар] — ручний дохід\n\
-        /deadlines — графік подачі, сплати та ОК-5\n\
+        /deadlines — графік подачі, сплати та ЄСВ / ОК-5\n\
         /export [рік] — завантажити CSV книгу доходів\n\
         /clear — скинути контекст AI-чату\n\n\
-        💬 Будь-яке звичайне повідомлення — запитання до <b>AI-бухгалтера (Gemini)</b>, який бачить твої актуальні цифри з бази.";
+        💬 Будь-яке звичайне повідомлення — запитання до <b>AI-бухгалтера (Gemini)</b>.";
 
     let _ = state
         .tg
@@ -142,121 +446,458 @@ async fn cmd_help(state: &AppState, chat_id: i64) {
         .await;
 }
 
-async fn cmd_status(state: &AppState, chat_id: i64) {
+async fn send_settings_message(
+    state: &AppState,
+    user: &UserSettings,
+    edit_message_id: Option<i64>,
+) {
+    let accounts = state.db.list_user_accounts(user.user_id).unwrap_or_default();
+    let mono_line = if user.has_monobank() {
+        let sync_note = if user.last_mono_sync.is_empty() {
+            "ще не синхронізовано".to_string()
+        } else {
+            format!("синхр. {}", user.last_mono_sync)
+        };
+        format!("✅ підключено ({} рах., {})", accounts.len(), sync_note)
+    } else {
+        "❌ не підключено".to_string()
+    };
+
+    let esv_line = if user.esv_exempt {
+        "звільнений (гіг-контракт / робота / пільга)"
+    } else {
+        "плачу сам (~5 707.02 грн/кв)"
+    };
+
+    let text = format!(
+        "<b>⚙️ Налаштування твого ФОП</b>\n\n\
+        • <b>Профіль:</b> {}\n\
+        • <b>ЄСВ:</b> {}\n\
+        • <b>Річний ліміт:</b> {}\n\
+        • <b>Monobank:</b> {}\n\
+        • <b>Авто-синхронізація:</b> {}\n\
+        • <b>Нагадування:</b> {}",
+        escape_html(&user.profile_label()),
+        esv_line,
+        format_uah(user.annual_limit_uah),
+        escape_html(&mono_line),
+        if user.auto_sync_enabled { "✅ увімкнено" } else { "❌ вимкнено" },
+        if user.reminders_enabled { "✅ увімкнено" } else { "❌ вимкнено" },
+    );
+
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "🏦 Monobank (підключити / статус)", "callback_data": "cb:mono_menu" }],
+            [{ "text": "🏷️ Група та ставка ФОП", "callback_data": "cb:group_menu" }],
+            [{ "text": "🛡 ЄСВ (сам / пільга)", "callback_data": "cb:esv_menu" }],
+            [{ "text": "📏 Змінити річний ліміт", "callback_data": "cb:limit_prompt" }],
+            [
+                {
+                    "text": format!("🔄 Авто-синхр.: {}", if user.auto_sync_enabled { "✅" } else { "❌" }),
+                    "callback_data": "cb:toggle_autosync"
+                },
+                {
+                    "text": format!("🔔 Нагад.: {}", if user.reminders_enabled { "✅" } else { "❌" }),
+                    "callback_data": "cb:toggle_reminders"
+                }
+            ],
+            [
+                { "text": "📥 Експорт CSV", "callback_data": "cb:export_csv" },
+                { "text": "🗑 Очистити дані", "callback_data": "cb:reset_confirm" }
+            ]
+        ]
+    });
+
+    if let Some(mid) = edit_message_id {
+        let _ = state
+            .tg
+            .edit_message_text(user.chat_id, mid, &text, Some("HTML"), Some(markup))
+            .await;
+    } else {
+        let _ = state
+            .tg
+            .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+            .await;
+    }
+}
+
+async fn send_group_menu(state: &AppState, user: &UserSettings, message_id: i64) {
+    let text = format!(
+        "<b>🏷️ Обери групу та ставку ФОП</b>\n\nПоточний вибір: <b>{}</b>\n\n<i>При зміні групи річний ліміт автоматично оновлюється до базового для цієї групи (2026).</i>",
+        escape_html(&user.profile_label())
+    );
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "3 група — 5% ЄП + 1% ВЗ (без ПДВ)", "callback_data": "cb:set_group:3_5" }],
+            [{ "text": "3 група — 3% ЄП + 1% ВЗ (+ ПДВ)", "callback_data": "cb:set_group:3_3" }],
+            [{ "text": "2 група (фікс. ЄП + ВЗ)", "callback_data": "cb:set_group:2" }],
+            [{ "text": "1 група (фікс. ЄП + ВЗ)", "callback_data": "cb:set_group:1" }],
+            [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
+        ]
+    });
+    let _ = state
+        .tg
+        .edit_message_text(user.chat_id, message_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+async fn send_esv_menu(state: &AppState, user: &UserSettings, message_id: i64) {
+    let cur = if user.esv_exempt {
+        "Звільнений (гіг-контракт / робота / пільга)"
+    } else {
+        "Плачу ЄСВ сам"
+    };
+    let text = format!(
+        "<b>🛡 Статус ЄСВ «за себе»</b>\n\nПоточний вибір: <b>{}</b>\n\n\
+        Якщо за тебе мінімальний ЄСВ платить роботодавець або резидент Дія.City (гіг-контракт), чи ти маєш пільгу (пенсіонер / інвалідність) — обери «Звільнений», і бот замість квартальних оплат нагадуватиме перевірити довідку ОК-5 у січні.",
+        cur
+    );
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "Плачу ЄСВ сам (5 707.02 грн/кв)", "callback_data": "cb:set_esv:0" }],
+            [{ "text": "Звільнений (гіг-контракт / робота / пільга)", "callback_data": "cb:set_esv:1" }],
+            [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
+        ]
+    });
+    let _ = state
+        .tg
+        .edit_message_text(user.chat_id, message_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+async fn send_mono_menu(state: &AppState, user: &UserSettings, message_id: i64) {
+    let accounts = state.db.list_user_accounts(user.user_id).unwrap_or_default();
+    let mut text = String::from("<b>🏦 Інтеграція Monobank</b>\n\n");
+
+    let markup = if user.has_monobank() {
+        text.push_str("Статус: <b>✅ Підключено</b> (токен зашифровано AES-256)\n");
+        if !user.last_mono_sync.is_empty() {
+            text.push_str(&format!("Остання синхронізація: {}\n", escape_html(&user.last_mono_sync)));
+        }
+        if !accounts.is_empty() {
+            text.push_str("\n<b>Знайдені ФОП-рахунки:</b>\n");
+            for a in &accounts {
+                text.push_str(&format!(
+                    "• {} — баланс {}\n",
+                    currency_label(a.currency_code),
+                    format_minor(a.balance, a.currency_code)
+                ));
+            }
+        }
+        json!({
+            "inline_keyboard": [
+                [
+                    { "text": "🔄 Синхр. (30 дн.)", "callback_data": "cb:sync_30" },
+                    { "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }
+                ],
+                [{ "text": "🔗 Оновити токен", "callback_data": "cb:mono_connect_prompt" }],
+                [{ "text": "🔌 Відключити Monobank", "callback_data": "cb:mono_disconnect" }],
+                [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
+            ]
+        })
+    } else {
+        text.push_str("Статус: <b>❌ Не підключено</b>\n\nПідключи свій персональний токен Monobank, щоб бот автоматично тягнув надходження ФОП, рахував курс НБУ та податки.");
+        json!({
+            "inline_keyboard": [
+                [{ "text": "🔗 Підключити Monobank", "callback_data": "cb:mono_connect_prompt" }],
+                [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
+            ]
+        })
+    };
+
+    let _ = state
+        .tg
+        .edit_message_text(user.chat_id, message_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+async fn handle_mono_token_input(state: &AppState, user: &UserSettings, raw_token: &str) {
+    let token = raw_token.trim();
+    if token.len() < 20 || token.contains(' ') {
+        send_err(
+            state,
+            user.chat_id,
+            "Це не схоже на токен Monobank. Повідомлення видалено. Надішли коректний токен з api.monobank.ua або напиши /cancel.",
+        )
+        .await;
+        return;
+    }
+
+    let _ = state
+        .tg
+        .send_message(
+            user.chat_id,
+            "🔐 Повідомлення з токеном видалено з чату. Перевіряю доступ у Monobank...",
+            None,
+            None,
+        )
+        .await;
+
+    match state
+        .mono
+        .validate_and_fetch_fop_accounts(user.user_id, token)
+        .await
+    {
+        Ok(accounts) => {
+            let encrypted = match state.cipher.encrypt(token) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    error!("Token encryption failed: {:#}", e);
+                    send_err(state, user.chat_id, "Помилка шифрування токена.").await;
+                    return;
+                }
+            };
+            if let Err(e) = state.db.set_monobank_token(user.user_id, &encrypted) {
+                error!("Saving token failed: {:#}", e);
+                send_err(state, user.chat_id, "Не вдалося зберегти токен у БД.").await;
+                return;
+            }
+            for acc in &accounts {
+                let _ = state.db.upsert_account(
+                    user.user_id,
+                    &crate::db::AccountRow {
+                        id: acc.id.clone(),
+                        iban: acc.iban.clone(),
+                        currency_code: acc.currency_code,
+                        account_type: acc.account_type.clone(),
+                        balance: acc.balance,
+                    },
+                );
+            }
+            let _ = state.db.set_pending_action(user.user_id, "");
+
+            let mut msg = format!(
+                "<b>✅ Monobank успішно підключено!</b>\n\nЗнайдено ФОП-рахунків: <b>{}</b>",
+                accounts.len()
+            );
+            for acc in &accounts {
+                msg.push_str(&format!(
+                    "\n• {} — баланс {}",
+                    currency_label(acc.currency_code),
+                    format_minor(acc.balance, acc.currency_code)
+                ));
+            }
+            if accounts.is_empty() {
+                msg.push_str("\n<i>Увага: активних ФОП-рахунків (type=fop) не знайдено.</i>");
+            }
+            msg.push_str("\n\nНатисни кнопку нижче, щоб завантажити надходження:");
+
+            let markup = json!({
+                "inline_keyboard": [
+                    [
+                        { "text": "🔄 Синхр. (30 дн.)", "callback_data": "cb:sync_30" },
+                        { "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }
+                    ],
+                    [{ "text": "⚙️ Налаштування", "callback_data": "cb:settings" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .send_message(user.chat_id, &msg, Some("HTML"), Some(markup))
+                .await;
+        }
+        Err(e) => {
+            warn!("Monobank token validation failed for user {}: {:#}", user.user_id, e);
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:cancel_action" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .send_message(
+                    user.chat_id,
+                    &format!(
+                        "⚠️ Не вдалося підключити токен: {}\n\nСпробуй надіслати інший токен або натисни «Скасувати».",
+                        escape_html(&e.to_string())
+                    ),
+                    Some("HTML"),
+                    Some(markup),
+                )
+                .await;
+        }
+    }
+}
+
+async fn handle_custom_limit_input(state: &AppState, user: &UserSettings, raw: &str) {
+    let cleaned = raw.replace([' ', '\u{00a0}'], "").replace(',', ".");
+    let Ok(val) = cleaned.parse::<f64>() else {
+        send_err(
+            state,
+            user.chat_id,
+            "Некоректне число. Надішли суму в гривнях (наприклад: 10091049) або /cancel.",
+        )
+        .await;
+        return;
+    };
+    if !val.is_finite() || val <= 0.0 {
+        send_err(state, user.chat_id, "Ліміт має бути більшим за 0.").await;
+        return;
+    }
+
+    let _ = state.db.set_annual_limit(user.user_id, round2(val));
+    let _ = state.db.set_pending_action(user.user_id, "");
+    if let Ok(Some(fresh)) = state.db.get_user(user.user_id) {
+        let _ = state
+            .tg
+            .send_message(
+                user.chat_id,
+                &format!("✅ Новий річний ліміт збережено: <b>{}</b>", format_uah(fresh.annual_limit_uah)),
+                Some("HTML"),
+                None,
+            )
+            .await;
+        send_settings_message(state, &fresh, None).await;
+    }
+}
+
+async fn cmd_status(state: &AppState, user: &UserSettings) {
     let today = kyiv_now().date_naive();
     let (year, q) = date_to_quarter(today);
-    let txs = match state.db.list_transactions_by_year(year) {
+    let txs = match state.db.list_transactions_by_year(user.user_id, year) {
         Ok(v) => v,
         Err(e) => {
-            send_err(state, chat_id, &format!("Помилка БД: {}", e)).await;
+            send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
             return;
         }
     };
-    let s = compute_quarter_summary(&txs, year, q, &state.config);
-    let last_sync = state
-        .db
-        .get_meta("last_mono_sync")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "ще не було".to_string());
+    let s = compute_quarter_summary(&txs, year, q, user);
+    let last_sync = if user.last_mono_sync.is_empty() {
+        "ще не було"
+    } else {
+        &user.last_mono_sync
+    };
 
-    let next_deadline = upcoming_deadlines(today, state.config.gig_contract_esv_exempt)
+    let next_deadline = upcoming_deadlines(today, user)
         .into_iter()
         .next()
-        .map(|d| format!("{} — <b>{}</b> (через {} дн.)", d.date, escape_html(&d.title), d.days_left))
+        .map(|d| {
+            format!(
+                "{} — <b>{}</b> (через {} дн.)",
+                d.date,
+                escape_html(&d.title),
+                d.days_left
+            )
+        })
         .unwrap_or_else(|| "немає".to_string());
 
-    let mono_status = if state.mono.is_some() { "✅ підключено" } else { "⚠️ не задано токен" };
-    let ai_status = if state.gemini.is_some() { "✅ підключено" } else { "⚠️ не задано ключ" };
+    let mono_status = if user.has_monobank() {
+        "✅ підключено"
+    } else {
+        "❌ не підключено (/settings)"
+    };
+    let ai_status = if state.gemini.is_some() {
+        "✅"
+    } else {
+        "⚠️"
+    };
+
+    let tax_block = if user.fop_group == 3 {
+        format!(
+            "<b>Податки за Q{}:</b>\n\
+            • ЄП ({:.0}%): <b>{}</b>\n\
+            • ВЗ ({:.0}%): <b>{}</b>\n\
+            • Разом до сплати: <b>{}</b>\n\n",
+            s.quarter,
+            user.ep_percent,
+            format_uah(s.ep_quarter_uah),
+            user.vz_percent,
+            format_uah(s.vz_quarter_uah),
+            format_uah(s.total_tax_quarter_uah),
+        )
+    } else {
+        format!(
+            "<b>Податки ({} група):</b>\n• Фіксовані щомісячні внески ЄП + ВЗ (до 20 числа).\n\n",
+            user.fop_group
+        )
+    };
 
     let text = format!(
-        "<b>📊 ФОП 3 групи — Q{} {}</b>\n\n\
+        "<b>📊 {} — Q{} {}</b>\n\n\
         <b>Дохід за Q{}:</b> {}\n\
         <b>Операцій враховано:</b> {} (виключено: {})\n\n\
-        <b>Податки за Q{}:</b>\n\
-        • ЄП ({:.0}%): <b>{}</b>\n\
-        • ВЗ ({:.0}%): <b>{}</b>\n\
-        • Разом до сплати: <b>{}</b>\n\n\
+        {}\
         <b>З початку {} року (наростаючим):</b>\n\
         • Дохід: {}\n\
         • Ліміт використано: {:.2}% із {} (залишок {})\n\
         • ЄСВ: {}\n\n\
         <b>Найближчий дедлайн:</b>\n{}\n\n\
         <i>Mono: {} | Gemini: {} | Остання синхр.: {}</i>",
+        escape_html(&user.profile_label()),
         s.quarter,
         s.year,
         s.quarter,
         format_uah(s.quarter_income_uah),
         s.tx_count,
         s.excluded_count,
-        s.quarter,
-        state.config.fop_tax_ep_percent,
-        format_uah(s.ep_quarter_uah),
-        state.config.fop_tax_vz_percent,
-        format_uah(s.vz_quarter_uah),
-        format_uah(s.total_tax_quarter_uah),
+        tax_block,
         s.year,
         format_uah(s.ytd_income_uah),
         s.limit_used_percent,
         format_uah(s.limit_uah),
         format_uah(s.limit_remaining_uah),
-        if state.config.gig_contract_esv_exempt {
-            "звільнений (гіг-контракт Дія.City — перевір ОК-5)"
+        if user.esv_exempt {
+            "звільнений (перевір ОК-5)"
         } else {
             "потрібна сплата щоквартально"
         },
         next_deadline,
         mono_status,
         ai_status,
-        escape_html(&last_sync)
+        escape_html(last_sync)
     );
 
     let _ = state
         .tg
-        .send_message(chat_id, &text, Some("HTML"), Some(main_keyboard()))
+        .send_message(user.chat_id, &text, Some("HTML"), Some(main_keyboard()))
         .await;
 }
 
-async fn cmd_quarter(state: &AppState, chat_id: i64, args: &[&str]) {
+async fn cmd_quarter(state: &AppState, user: &UserSettings, args: &[&str]) {
     let (year, q) = match parse_year_quarter(args) {
         Ok(v) => v,
         Err(msg) => {
-            send_err(state, chat_id, &msg).await;
+            send_err(state, user.chat_id, &msg).await;
             return;
         }
     };
-    let txs = match state.db.list_transactions_by_year(year) {
+    let txs = match state.db.list_transactions_by_year(user.user_id, year) {
         Ok(v) => v,
         Err(e) => {
-            send_err(state, chat_id, &format!("Помилка БД: {}", e)).await;
+            send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
             return;
         }
     };
-    let s = compute_quarter_summary(&txs, year, q, &state.config);
+    let s = compute_quarter_summary(&txs, year, q, user);
     let q_txs: Vec<_> = txs.iter().filter(|t| t.quarter == q).collect();
 
     let mut text = format!(
-        "<b>📅 Звіт за Q{} {}</b>\n\n\
+        "<b>📅 Звіт за Q{} {}</b>\n\
         • Дохід за квартал: <b>{}</b>\n\
-        • Наростаючим з поч. року: <b>{}</b>\n\
-        • ЄП ({:.0}%) за квартал: <b>{}</b> (нарост.: {})\n\
-        • ВЗ ({:.0}%) за квартал: <b>{}</b> (нарост.: {})\n\
-        • Разом за квартал: <b>{}</b>\n\
-        • Враховано операцій: {} | Виключено: {}\n",
+        • Наростаючим з поч. року: <b>{}</b>\n",
         q,
         year,
         format_uah(s.quarter_income_uah),
         format_uah(s.ytd_income_uah),
-        state.config.fop_tax_ep_percent,
-        format_uah(s.ep_quarter_uah),
-        format_uah(s.ep_ytd_uah),
-        state.config.fop_tax_vz_percent,
-        format_uah(s.vz_quarter_uah),
-        format_uah(s.vz_ytd_uah),
-        format_uah(s.total_tax_quarter_uah),
-        s.tx_count,
-        s.excluded_count,
     );
+    if user.fop_group == 3 {
+        text.push_str(&format!(
+            "• ЄП ({:.0}%) за квартал: <b>{}</b> (нарост.: {})\n\
+            • ВЗ ({:.0}%) за квартал: <b>{}</b> (нарост.: {})\n\
+            • Разом за квартал: <b>{}</b>\n",
+            user.ep_percent,
+            format_uah(s.ep_quarter_uah),
+            format_uah(s.ep_ytd_uah),
+            user.vz_percent,
+            format_uah(s.vz_quarter_uah),
+            format_uah(s.vz_ytd_uah),
+            format_uah(s.total_tax_quarter_uah),
+        ));
+    }
+    text.push_str(&format!(
+        "• Враховано операцій: {} | Виключено: {}\n",
+        s.tx_count, s.excluded_count
+    ));
 
     if !q_txs.is_empty() {
         text.push_str("\n<b>Надходження кварталу:</b>\n");
@@ -279,36 +920,65 @@ async fn cmd_quarter(state: &AppState, chat_id: i64, args: &[&str]) {
             ));
         }
         if q_txs.len() > 25 {
-            text.push_str(&format!("... та ще {} операцій (/export {} для повного CSV)\n", q_txs.len() - 25, year));
+            text.push_str(&format!(
+                "... та ще {} операцій (/export {} для повного CSV)\n",
+                q_txs.len() - 25,
+                year
+            ));
         }
     }
 
-    let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+    let _ = state.tg.send_message(user.chat_id, &text, Some("HTML"), None).await;
 }
 
-async fn cmd_declaration(state: &AppState, chat_id: i64, args: &[&str]) {
+async fn cmd_declaration(state: &AppState, user: &UserSettings, args: &[&str]) {
     let (year, q) = match parse_year_quarter(args) {
         Ok(v) => v,
         Err(msg) => {
-            send_err(state, chat_id, &msg).await;
+            send_err(state, user.chat_id, &msg).await;
             return;
         }
     };
 
-    let txs = match state.db.list_transactions_by_year(year) {
+    let txs = match state.db.list_transactions_by_year(user.user_id, year) {
         Ok(v) => v,
         Err(e) => {
-            send_err(state, chat_id, &format!("Помилка БД: {}", e)).await;
+            send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
             return;
         }
     };
-    let s = compute_quarter_summary(&txs, year, q, &state.config);
 
+    if user.fop_group != 3 {
+        let s = compute_quarter_summary(&txs, year, 4, user);
+        let esv_note = if user.esv_exempt {
+            "Перевір ОК-5: якщо ЄСВ сплачено за всі 12 міс. — Додаток 1 не подавай."
+        } else {
+            "Подай річний Додаток 1 (ЄСВ) разом із річною декларацією."
+        };
+        let text = format!(
+            "<b>📝 Дані для річної декларації — {} ({} група)</b>\n\n\
+            • Загальний дохід за рік: <b>{}</b>\n\
+            • Використано ліміту: <b>{:.2}%</b> із {}\n\
+            • ЄП та ВЗ сплачуються фіксованими авансами щомісяця до 20 числа.\n\n\
+            <b>ЄСВ:</b> {}\n\n\
+            <i>Звір актуальні ставки й IBAN-рахунки в cabinet.tax.gov.ua.</i>",
+            year,
+            user.fop_group,
+            format_uah(s.ytd_income_uah),
+            s.limit_used_percent,
+            format_uah(s.limit_uah),
+            esv_note
+        );
+        let _ = state.tg.send_message(user.chat_id, &text, Some("HTML"), None).await;
+        return;
+    }
+
+    let s = compute_quarter_summary(&txs, year, q, user);
     let esv_block = if q == 4 {
-        if state.config.gig_contract_esv_exempt {
+        if user.esv_exempt {
             "\n<b>Чекліст ЄСВ (Додаток 1):</b>\n\
             1. Замов довідку <b>ОК-5</b> у Дії або на portal.pfu.gov.ua.\n\
-            2. Якщо компанія (Дія.City) сплатила ЄСВ за всі 12 місяців — <b>Додаток 1 НЕ подавай</b>.\n\
+            2. Якщо ЄСВ сплачено за всі 12 місяців — <b>Додаток 1 НЕ подавай</b>.\n\
             3. Якщо якісь місяці «випали» — сплати ЄСВ за ті місяці та подай Додаток 1."
         } else {
             "\n<b>Чекліст ЄСВ:</b>\nПодай річний Додаток 1 (ЄСВ) разом із декларацією за IV квартал."
@@ -320,7 +990,7 @@ async fn cmd_declaration(state: &AppState, chat_id: i64, args: &[&str]) {
     let text = format!(
         "<b>📝 Дані для декларації — Q{} {}</b>\n\n\
         <b>Що вводити в Дії / ЕКПП (наростаючим з поч. року):</b>\n\
-        • Дохід (ряд. 06 / в Дії за квартал або рік): <b>{}</b>\n\
+        • Дохід наростаючим: <b>{}</b>\n\
         • Дохід саме за Q{}: <b>{}</b>\n\
         • ЄП ({:.0}%) наростаючим: <b>{}</b>\n\
         • До сплати ЄП за Q{}: <b>{}</b>\n\
@@ -333,11 +1003,11 @@ async fn cmd_declaration(state: &AppState, chat_id: i64, args: &[&str]) {
         format_uah(s.ytd_income_uah),
         q,
         format_uah(s.quarter_income_uah),
-        state.config.fop_tax_ep_percent,
+        user.ep_percent,
         format_uah(s.ep_ytd_uah),
         q,
         format_uah(s.ep_quarter_uah),
-        state.config.fop_tax_vz_percent,
+        user.vz_percent,
         format_uah(s.vz_ytd_uah),
         q,
         format_uah(s.vz_quarter_uah),
@@ -346,38 +1016,72 @@ async fn cmd_declaration(state: &AppState, chat_id: i64, args: &[&str]) {
         esv_block
     );
 
-    let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+    let _ = state.tg.send_message(user.chat_id, &text, Some("HTML"), None).await;
 }
 
-async fn cmd_sync(state: &AppState, chat_id: i64) {
-    let Some(mono) = state.mono.clone() else {
-        send_err(
-            state,
-            chat_id,
-            "MONOBANK_TOKEN не налаштовано у .env. Отримай токен на api.monobank.ua і додай у /var/www/fop-bot/.env.",
-        )
-        .await;
-        return;
-    };
-
-    let Ok(_guard) = state.sync_lock.try_lock() else {
+async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
+    if !user.has_monobank() {
+        let markup = json!({
+            "inline_keyboard": [
+                [{ "text": "🏦 Підключити Monobank", "callback_data": "cb:mono_menu" }]
+            ]
+        });
         let _ = state
             .tg
-            .send_message(chat_id, "⏳ Синхронізація Monobank вже виконується. Зачекай трохи.", None, None)
+            .send_message(
+                user.chat_id,
+                "Monobank ще не підключено. Натисни кнопку нижче або /settings.",
+                None,
+                Some(markup),
+            )
+            .await;
+        return;
+    }
+
+    let token = match state.cipher.decrypt(&user.monobank_token_enc) {
+        Ok(t) => t,
+        Err(e) => {
+            error!("Decrypt token failed for user {}: {:#}", user.user_id, e);
+            send_err(
+                &state,
+                user.chat_id,
+                "Не вдалося розшифрувати токен Monobank. Підключи його заново у /settings.",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let user_lock = state.mono.get_user_sync_lock(user.user_id).await;
+    let Ok(_guard) = user_lock.try_lock() else {
+        let _ = state
+            .tg
+            .send_message(
+                user.chat_id,
+                "⏳ Твоя синхронізація Monobank вже виконується. Зачекай трохи.",
+                None,
+                None,
+            )
             .await;
         return;
     };
 
     let _ = state
         .tg
-        .send_message(chat_id, "🔄 Синхронізую ФОП-рахунки Monobank за останні 30 днів (ліміт API — 1 запит/хв)...", None, None)
+        .send_message(
+            user.chat_id,
+            "🔄 Синхронізую твої ФОП-рахунки Monobank за останні 30 днів (ліміт API — 1 запит/хв)...",
+            None,
+            None,
+        )
         .await;
 
     let to_unix = Utc::now().timestamp();
     let from_unix = to_unix - 30 * 24 * 60 * 60;
 
-    match mono
-        .sync_range(&state.db, &state.nbu, from_unix, to_unix, |_| {})
+    match state
+        .mono
+        .sync_range(user.user_id, &token, &state.db, &state.nbu, from_unix, to_unix, |_| {})
         .await
     {
         Ok(summary) => {
@@ -409,37 +1113,83 @@ async fn cmd_sync(state: &AppState, chat_id: i64) {
                 }
             }
 
-            let _ = state.tg.send_message(chat_id, &msg, Some("HTML"), None).await;
+            let _ = state
+                .tg
+                .send_message(user.chat_id, &msg, Some("HTML"), None)
+                .await;
         }
         Err(e) => {
-            error!("Monobank sync failed: {:#}", e);
-            send_err(state, chat_id, &format!("Помилка синхронізації Monobank: {}", e)).await;
+            error!("Monobank sync failed for user {}: {:#}", user.user_id, e);
+            send_err(
+                &state,
+                user.chat_id,
+                &format!("Помилка синхронізації Monobank: {}", e),
+            )
+            .await;
         }
     }
 }
 
-async fn cmd_sync_year(state: Arc<AppState>, chat_id: i64, args: &[&str]) {
-    let Some(mono) = state.mono.clone() else {
-        send_err(&state, chat_id, "MONOBANK_TOKEN не налаштовано у .env.").await;
+async fn cmd_sync_year(state: Arc<AppState>, user: UserSettings, args: &[&str]) {
+    if !user.has_monobank() {
+        let markup = json!({
+            "inline_keyboard": [
+                [{ "text": "🏦 Підключити Monobank", "callback_data": "cb:mono_menu" }]
+            ]
+        });
+        let _ = state
+            .tg
+            .send_message(
+                user.chat_id,
+                "Monobank ще не підключено. Натисни кнопку нижче або /settings.",
+                None,
+                Some(markup),
+            )
+            .await;
         return;
+    }
+
+    let token = match state.cipher.decrypt(&user.monobank_token_enc) {
+        Ok(t) => t,
+        Err(e) => {
+            error!("Decrypt token failed for user {}: {:#}", user.user_id, e);
+            send_err(
+                &state,
+                user.chat_id,
+                "Не вдалося розшифрувати токен Monobank. Підключи його заново у /settings.",
+            )
+            .await;
+            return;
+        }
     };
 
-    let current_year = kyiv_now().date_naive().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+    let current_year = kyiv_now()
+        .date_naive()
+        .format("%Y")
+        .to_string()
+        .parse::<i32>()
+        .unwrap_or(2026);
     let year = match args.first() {
         Some(s) => match s.parse::<i32>() {
             Ok(y) if (2020..=2035).contains(&y) => y,
             _ => {
-                send_err(&state, chat_id, "Некоректний рік. Приклад: /sync_year 2026").await;
+                send_err(&state, user.chat_id, "Некоректний рік. Приклад: /sync_year 2026").await;
                 return;
             }
         },
         None => current_year,
     };
 
-    if state.sync_lock.try_lock().is_err() {
+    let user_lock = state.mono.get_user_sync_lock(user.user_id).await;
+    if user_lock.try_lock().is_err() {
         let _ = state
             .tg
-            .send_message(chat_id, "⏳ Інша синхронізація Monobank вже виконується.", None, None)
+            .send_message(
+                user.chat_id,
+                "⏳ Інша твоя синхронізація Monobank вже виконується.",
+                None,
+                None,
+            )
             .await;
         return;
     }
@@ -447,7 +1197,7 @@ async fn cmd_sync_year(state: Arc<AppState>, chat_id: i64, args: &[&str]) {
     let _ = state
         .tg
         .send_message(
-            chat_id,
+            user.chat_id,
             &format!(
                 "⏳ Запускаю фонове завантаження {} року з Monobank.\nЧерез ліміт API (1 запит/хв) це займе кілька хвилин — я повідомлю, коли закінчу.",
                 year
@@ -458,8 +1208,11 @@ async fn cmd_sync_year(state: Arc<AppState>, chat_id: i64, args: &[&str]) {
         .await;
 
     tokio::spawn(async move {
-        let _guard = state.sync_lock.lock().await;
-        let start_naive = NaiveDate::from_ymd_opt(year, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let _guard = user_lock.lock().await;
+        let start_naive = NaiveDate::from_ymd_opt(year, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
         let from_unix = Kyiv
             .from_local_datetime(&start_naive)
             .earliest()
@@ -467,23 +1220,28 @@ async fn cmd_sync_year(state: Arc<AppState>, chat_id: i64, args: &[&str]) {
             .unwrap_or_else(|| Utc::now().timestamp() - 365 * 86400);
 
         let now_unix = Utc::now().timestamp();
-        let end_of_year_unix = NaiveDate::from_ymd_opt(year, 12, 31)
+        let end_of_year_naive = NaiveDate::from_ymd_opt(year, 12, 31)
             .unwrap()
             .and_hms_opt(23, 59, 59)
             .unwrap();
         let year_end_ts = Kyiv
-            .from_local_datetime(&end_of_year_unix)
+            .from_local_datetime(&end_of_year_naive)
             .latest()
             .map(|dt| dt.timestamp())
             .unwrap_or(now_unix);
         let to_unix = year_end_ts.min(now_unix);
 
-        let mut progress_msgs = Vec::new();
-        let res = mono
-            .sync_range(&state.db, &state.nbu, from_unix, to_unix, |p| {
-                info!("sync_year progress: {}", p);
-                progress_msgs.push(p);
-            })
+        let res = state
+            .mono
+            .sync_range(
+                user.user_id,
+                &token,
+                &state.db,
+                &state.nbu,
+                from_unix,
+                to_unix,
+                |p| info!("sync_year user={} progress: {}", user.user_id, p),
+            )
             .await;
 
         match res {
@@ -504,35 +1262,45 @@ async fn cmd_sync_year(state: Arc<AppState>, chat_id: i64, args: &[&str]) {
                     summary.skipped_existing,
                     year
                 );
-                let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+                let _ = state
+                    .tg
+                    .send_message(user.chat_id, &text, Some("HTML"), None)
+                    .await;
             }
             Err(e) => {
-                error!("sync_year failed: {:#}", e);
-                send_err(&state, chat_id, &format!("Помилка /sync_year {}: {}", year, e)).await;
+                error!("sync_year failed for user {}: {:#}", user.user_id, e);
+                send_err(
+                    &state,
+                    user.chat_id,
+                    &format!("Помилка /sync_year {}: {}", year, e),
+                )
+                .await;
             }
         }
     });
 }
 
-async fn cmd_txs(state: &AppState, chat_id: i64, args: &[&str]) {
+async fn cmd_txs(state: &AppState, user: &UserSettings, args: &[&str]) {
     let today = kyiv_now().date_naive();
     let (year, default_q) = date_to_quarter(today);
 
     let txs = match args.first() {
         Some(q_str) => match q_str.trim().trim_start_matches(['Q', 'q']).parse::<u32>() {
-            Ok(q) if (1..=4).contains(&q) => state.db.list_transactions_by_quarter(year, q),
+            Ok(q) if (1..=4).contains(&q) => {
+                state.db.list_transactions_by_quarter(user.user_id, year, q)
+            }
             _ => {
-                send_err(state, chat_id, "Приклад: /txs або /txs 4").await;
+                send_err(state, user.chat_id, "Приклад: /txs або /txs 4").await;
                 return;
             }
         },
-        None => state.db.list_recent_transactions(20),
+        None => state.db.list_recent_transactions(user.user_id, 20),
     };
 
     let txs = match txs {
         Ok(v) => v,
         Err(e) => {
-            send_err(state, chat_id, &format!("Помилка БД: {}", e)).await;
+            send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
             return;
         }
     };
@@ -541,8 +1309,11 @@ async fn cmd_txs(state: &AppState, chat_id: i64, args: &[&str]) {
         let _ = state
             .tg
             .send_message(
-                chat_id,
-                &format!("Операцій поки немає (Q{} {}). Натисни /sync або додай вручну через /add.", default_q, year),
+                user.chat_id,
+                &format!(
+                    "Операцій поки немає (Q{} {}). Підключи Monobank у /settings або додай вручну через /add.",
+                    default_q, year
+                ),
                 None,
                 None,
             )
@@ -578,20 +1349,23 @@ async fn cmd_txs(state: &AppState, chat_id: i64, args: &[&str]) {
         }
     }
 
-    let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &text, Some("HTML"), None)
+        .await;
 }
 
-async fn cmd_toggle(state: &AppState, chat_id: i64, args: &[&str]) {
+async fn cmd_toggle(state: &AppState, user: &UserSettings, args: &[&str]) {
     let Some(id_str) = args.first() else {
-        send_err(state, chat_id, "Використання: /toggle <ID>").await;
+        send_err(state, user.chat_id, "Використання: /toggle <ID>").await;
         return;
     };
     let Ok(row_id) = id_str.trim().trim_start_matches('#').parse::<i64>() else {
-        send_err(state, chat_id, "Некоректний ID операції.").await;
+        send_err(state, user.chat_id, "Некоректний ID операції.").await;
         return;
     };
 
-    match state.db.toggle_transaction_included(row_id) {
+    match state.db.toggle_transaction_included(user.user_id, row_id) {
         Ok(Some(tx)) => {
             let status = if tx.included_in_income {
                 "✅ ВКЛЮЧЕНО в дохід"
@@ -605,34 +1379,45 @@ async fn cmd_toggle(state: &AppState, chat_id: i64, args: &[&str]) {
                 format_uah(tx.uah_income),
                 status
             );
-            let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+            let _ = state
+                .tg
+                .send_message(user.chat_id, &text, Some("HTML"), None)
+                .await;
         }
-        Ok(None) => send_err(state, chat_id, &format!("Операцію #{} не знайдено.", row_id)).await,
-        Err(e) => send_err(state, chat_id, &format!("Помилка БД: {}", e)).await,
+        Ok(None) => send_err(state, user.chat_id, &format!("Операцію #{} не знайдено.", row_id)).await,
+        Err(e) => send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await,
     }
 }
 
-async fn cmd_fee(state: &AppState, chat_id: i64, args: &[&str]) {
+async fn cmd_fee(state: &AppState, user: &UserSettings, args: &[&str]) {
     if args.len() < 2 {
-        send_err(state, chat_id, "Використання: /fee <ID> <комісія_у_валюті_платежу>\nПриклад: /fee 12 25").await;
+        send_err(
+            state,
+            user.chat_id,
+            "Використання: /fee <ID> <комісія_у_валюті_платежу>\nПриклад: /fee 12 25",
+        )
+        .await;
         return;
     }
     let Ok(row_id) = args[0].trim().trim_start_matches('#').parse::<i64>() else {
-        send_err(state, chat_id, "Некоректний ID операції.").await;
+        send_err(state, user.chat_id, "Некоректний ID операції.").await;
         return;
     };
     let fee_norm = args[1].trim().replace(',', ".");
     let Ok(fee_val) = fee_norm.parse::<f64>() else {
-        send_err(state, chat_id, "Некоректна сума комісії.").await;
+        send_err(state, user.chat_id, "Некоректна сума комісії.").await;
         return;
     };
     if fee_val < 0.0 || !fee_val.is_finite() {
-        send_err(state, chat_id, "Комісія не може бути від'ємною.").await;
+        send_err(state, user.chat_id, "Комісія не може бути від'ємною.").await;
         return;
     }
     let fee_minor = (fee_val * 100.0).round() as i64;
 
-    match state.db.set_transaction_swift_fee(row_id, fee_minor) {
+    match state
+        .db
+        .set_transaction_swift_fee(user.user_id, row_id, fee_minor)
+    {
         Ok(Some(tx)) => {
             let text = format!(
                 "<b>✅ Оновлено SWIFT-комісію для #{}</b>\n\
@@ -647,18 +1432,21 @@ async fn cmd_fee(state: &AppState, chat_id: i64, args: &[&str]) {
                 tx.nbu_rate,
                 format_uah(tx.uah_income)
             );
-            let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+            let _ = state
+                .tg
+                .send_message(user.chat_id, &text, Some("HTML"), None)
+                .await;
         }
-        Ok(None) => send_err(state, chat_id, &format!("Операцію #{} не знайдено.", row_id)).await,
-        Err(e) => send_err(state, chat_id, &format!("Помилка БД: {}", e)).await,
+        Ok(None) => send_err(state, user.chat_id, &format!("Операцію #{} не знайдено.", row_id)).await,
+        Err(e) => send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await,
     }
 }
 
-async fn cmd_add(state: &AppState, chat_id: i64, args: &[&str]) {
+async fn cmd_add(state: &AppState, user: &UserSettings, args: &[&str]) {
     if args.len() < 3 {
         send_err(
             state,
-            chat_id,
+            user.chat_id,
             "Використання: /add <YYYY-MM-DD> <сума> <USD|EUR|UAH> [коментар]\nПриклад: /add 2026-12-15 3000 USD Invoice #14",
         )
         .await;
@@ -666,20 +1454,20 @@ async fn cmd_add(state: &AppState, chat_id: i64, args: &[&str]) {
     }
 
     let Ok(date) = NaiveDate::parse_from_str(args[0], "%Y-%m-%d") else {
-        send_err(state, chat_id, "Некоректна дата. Формат: YYYY-MM-DD").await;
+        send_err(state, user.chat_id, "Некоректна дата. Формат: YYYY-MM-DD").await;
         return;
     };
     let amount_norm = args[1].trim().replace(',', ".");
     let Ok(amount_val) = amount_norm.parse::<f64>() else {
-        send_err(state, chat_id, "Некоректна сума.").await;
+        send_err(state, user.chat_id, "Некоректна сума.").await;
         return;
     };
     if amount_val <= 0.0 || !amount_val.is_finite() {
-        send_err(state, chat_id, "Сума має бути більшою за 0.").await;
+        send_err(state, user.chat_id, "Сума має бути більшою за 0.").await;
         return;
     }
     let Some(currency_code) = parse_currency_code(args[2]) else {
-        send_err(state, chat_id, "Підтримуються валюти: USD, EUR, UAH.").await;
+        send_err(state, user.chat_id, "Підтримуються валюти: USD, EUR, UAH.").await;
         return;
     };
     let comment = if args.len() > 3 {
@@ -691,7 +1479,12 @@ async fn cmd_add(state: &AppState, chat_id: i64, args: &[&str]) {
     let nbu_rate = match state.nbu.get_rate(&state.db, currency_code, date).await {
         Ok(r) => r,
         Err(e) => {
-            send_err(state, chat_id, &format!("Не вдалося отримати курс НБУ на {}: {}", date, e)).await;
+            send_err(
+                state,
+                user.chat_id,
+                &format!("Не вдалося отримати курс НБУ на {}: {}", date, e),
+            )
+            .await;
             return;
         }
     };
@@ -705,7 +1498,11 @@ async fn cmd_add(state: &AppState, chat_id: i64, args: &[&str]) {
         .earliest()
         .map(|dt| dt.timestamp())
         .unwrap_or_else(|| Utc::now().timestamp());
-    let ext_id = format!("manual:{}:{}", Utc::now().timestamp_nanos_opt().unwrap_or(tx_time), amount_minor);
+    let ext_id = format!(
+        "manual:{}:{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(tx_time),
+        amount_minor
+    );
 
     let new_tx = NewTransaction {
         ext_id,
@@ -726,17 +1523,26 @@ async fn cmd_add(state: &AppState, chat_id: i64, args: &[&str]) {
         source: "manual".to_string(),
     };
 
-    match state.db.insert_transaction_if_new(&new_tx) {
+    match state.db.insert_transaction_if_new(user.user_id, &new_tx) {
         Ok(Some(tx)) => {
-            let ep = round2(uah_income * state.config.fop_tax_ep_percent / 100.0);
-            let vz = round2(uah_income * state.config.fop_tax_vz_percent / 100.0);
+            let tax_note = if user.fop_group == 3 {
+                let ep = round2(uah_income * user.ep_percent / 100.0);
+                let vz = round2(uah_income * user.vz_percent / 100.0);
+                format!(
+                    "\n• Відкласти на податки: ЄП {} + ВЗ {} = <b>{}</b>",
+                    format_uah(ep),
+                    format_uah(vz),
+                    format_uah(ep + vz)
+                )
+            } else {
+                String::new()
+            };
             let text = format!(
                 "<b>✅ Додано дохід #{}</b>\n\
                 • Дата: {} (Q{} {})\n\
                 • Сума: {} {}\n\
                 • Курс НБУ: {:.4}\n\
-                • Дохід у грн: <b>{}</b>\n\
-                • Відкласти на податки: ЄП {} + ВЗ {} = <b>{}</b>",
+                • Дохід у грн: <b>{}</b>{}",
                 tx.row_id,
                 tx.kyiv_date,
                 quarter,
@@ -745,51 +1551,74 @@ async fn cmd_add(state: &AppState, chat_id: i64, args: &[&str]) {
                 currency_label(currency_code),
                 nbu_rate,
                 format_uah(uah_income),
-                format_uah(ep),
-                format_uah(vz),
-                format_uah(ep + vz)
+                tax_note
             );
-            let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+            let _ = state
+                .tg
+                .send_message(user.chat_id, &text, Some("HTML"), None)
+                .await;
         }
-        Ok(None) => send_err(state, chat_id, "Операція вже існує.").await,
-        Err(e) => send_err(state, chat_id, &format!("Помилка БД: {}", e)).await,
+        Ok(None) => send_err(state, user.chat_id, "Операція вже існує.").await,
+        Err(e) => send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await,
     }
 }
 
-async fn cmd_export(state: &AppState, chat_id: i64, args: &[&str]) {
-    let default_year = kyiv_now().date_naive().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+async fn cmd_export(state: &AppState, user: &UserSettings, args: &[&str]) {
+    let default_year = kyiv_now()
+        .date_naive()
+        .format("%Y")
+        .to_string()
+        .parse::<i32>()
+        .unwrap_or(2026);
     let year = match args.first() {
         Some(s) => match s.parse::<i32>() {
             Ok(y) if (2020..=2035).contains(&y) => y,
             _ => {
-                send_err(state, chat_id, "Приклад: /export або /export 2026").await;
+                send_err(state, user.chat_id, "Приклад: /export або /export 2026").await;
                 return;
             }
         },
         None => default_year,
     };
 
-    let txs = match state.db.list_transactions_by_year(year) {
+    let txs = match state.db.list_transactions_by_year(user.user_id, year) {
         Ok(v) => v,
         Err(e) => {
-            send_err(state, chat_id, &format!("Помилка БД: {}", e)).await;
+            send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
             return;
         }
     };
 
     let bytes = export_csv(&txs);
     let filename = format!("fop_income_{}.csv", year);
-    let caption = format!("Книга обліку доходів за {} рік ({} записів, UTF-8 CSV)", year, txs.len());
-    if let Err(e) = state.tg.send_document(chat_id, &filename, bytes, &caption).await {
-        send_err(state, chat_id, &format!("Не вдалося надіслати файл: {}", e)).await;
+    let caption = format!(
+        "Книга обліку доходів за {} рік ({} записів, UTF-8 CSV)",
+        year,
+        txs.len()
+    );
+    if let Err(e) = state
+        .tg
+        .send_document(user.chat_id, &filename, bytes, &caption)
+        .await
+    {
+        send_err(
+            state,
+            user.chat_id,
+            &format!("Не вдалося надіслати файл: {}", e),
+        )
+        .await;
     }
 }
 
-async fn cmd_deadlines(state: &AppState, chat_id: i64) {
+async fn cmd_deadlines(state: &AppState, user: &UserSettings) {
     let today = kyiv_now().date_naive();
-    let items = upcoming_deadlines(today, state.config.gig_contract_esv_exempt);
+    let items = upcoming_deadlines(today, user);
 
-    let mut text = format!("<b>📅 Найближчі дедлайни (станом на {})</b>\n\n", today);
+    let mut text = format!(
+        "<b>📅 Найближчі дедлайни ({}, станом на {})</b>\n\n",
+        escape_html(&user.profile_label()),
+        today
+    );
     for item in items.iter().take(8) {
         text.push_str(&format!(
             "• <b>{}</b> — {} <i>(через {} дн.)</i>\n  {}\n\n",
@@ -800,46 +1629,105 @@ async fn cmd_deadlines(state: &AppState, chat_id: i64) {
         ));
     }
 
-    let _ = state.tg.send_message(chat_id, &text, Some("HTML"), None).await;
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &text, Some("HTML"), None)
+        .await;
 }
 
-async fn cmd_clear(state: &AppState, chat_id: i64) {
-    match state.db.clear_chat_history(chat_id) {
+async fn cmd_clear(state: &AppState, user: &UserSettings) {
+    match state.db.clear_chat_history(user.user_id) {
         Ok(_) => {
             let _ = state
                 .tg
-                .send_message(chat_id, "🧹 Історію діалогу з AI-бухгалтером очищено.", None, None)
+                .send_message(
+                    user.chat_id,
+                    "🧹 Історію діалогу з AI-бухгалтером очищено.",
+                    None,
+                    None,
+                )
                 .await;
         }
-        Err(e) => send_err(state, chat_id, &format!("Помилка БД: {}", e)).await,
+        Err(e) => send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await,
     }
 }
 
-async fn handle_ai_chat(state: &AppState, chat_id: i64, question: &str) {
+async fn cmd_admin_stats(state: &AppState, user: &UserSettings) {
+    if !state.config.admin_telegram_ids.contains(&user.user_id) {
+        return;
+    }
+    match state.db.count_users_stats() {
+        Ok((total, mono, txs)) => {
+            let text = format!(
+                "<b>📈 Статистика бота</b>\n\n\
+                • Всього користувачів: <b>{}</b>\n\
+                • Підключено Monobank: <b>{}</b>\n\
+                • Всього операцій у БД: <b>{}</b>",
+                total, mono, txs
+            );
+            let _ = state
+                .tg
+                .send_message(user.chat_id, &text, Some("HTML"), None)
+                .await;
+        }
+        Err(e) => send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await,
+    }
+}
+
+async fn handle_ai_chat(state: &AppState, user: &UserSettings, question: &str) {
     let Some(gemini) = state.gemini.as_ref() else {
         send_err(
             state,
-            chat_id,
-            "GEMINI_API_KEY не налаштовано у .env. Додай ключ із Google AI Studio у /var/www/fop-bot/.env.",
+            user.chat_id,
+            "AI-бухгалтер (GEMINI_API_KEY) тимчасово не налаштований адміністратором бота.",
         )
         .await;
         return;
     };
 
-    state.tg.send_chat_action(chat_id, "typing").await;
-
-    let ctx = format_context_for_ai(&state.db, &state.config);
-    let history = state.db.get_chat_history(chat_id, 12).unwrap_or_default();
-
-    match gemini.ask(&ctx, &history, question).await {
-        Ok(answer) => {
-            let _ = state.db.append_chat(chat_id, "user", question);
-            let _ = state.db.append_chat(chat_id, "model", &answer);
-            let _ = state.tg.send_message(chat_id, &answer, None, None).await;
+    let today_str = kyiv_now().date_naive().format("%Y-%m-%d").to_string();
+    match state.db.check_and_increment_ai_quota(
+        user.user_id,
+        &today_str,
+        state.config.gemini_daily_limit_per_user,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            send_err(
+                state,
+                user.chat_id,
+                &format!(
+                    "Денний ліміт AI-запитів ({} / день) вичерпано. Спробуй завтра — облік і команди працюють без обмежень.",
+                    state.config.gemini_daily_limit_per_user
+                ),
+            )
+            .await;
+            return;
         }
         Err(e) => {
-            error!("Gemini API error: {:#}", e);
-            send_err(state, chat_id, &format!("Помилка AI-бухгалтера (Gemini): {}", e)).await;
+            error!("Quota check failed: {:#}", e);
+        }
+    }
+
+    state.tg.send_chat_action(user.chat_id, "typing").await;
+
+    let ctx = format_context_for_ai(&state.db, user);
+    let history = state.db.get_chat_history(user.user_id, 12).unwrap_or_default();
+
+    match gemini.ask(user, &ctx, &history, question).await {
+        Ok(answer) => {
+            let _ = state.db.append_chat(user.user_id, "user", question);
+            let _ = state.db.append_chat(user.user_id, "model", &answer);
+            let _ = state.tg.send_message(user.chat_id, &answer, None, None).await;
+        }
+        Err(e) => {
+            error!("Gemini API error for user {}: {:#}", user.user_id, e);
+            send_err(
+                state,
+                user.chat_id,
+                &format!("Помилка AI-бухгалтера (Gemini): {}", e),
+            )
+            .await;
         }
     }
 }
@@ -852,7 +1740,9 @@ fn parse_year_quarter(args: &[&str]) -> Result<(i32, u32), String> {
         0 => Ok((cur_year, cur_q)),
         1 => {
             let v = args[0].trim().trim_start_matches(['Q', 'q']);
-            let num = v.parse::<i32>().map_err(|_| "Приклад: /declaration 2026 4 або /declaration 4".to_string())?;
+            let num = v
+                .parse::<i32>()
+                .map_err(|_| "Приклад: /declaration 2026 4 або /declaration 4".to_string())?;
             if (1..=4).contains(&num) {
                 Ok((cur_year, num as u32))
             } else if (2020..=2035).contains(&num) {
@@ -862,7 +1752,9 @@ fn parse_year_quarter(args: &[&str]) -> Result<(i32, u32), String> {
             }
         }
         _ => {
-            let year = args[0].parse::<i32>().map_err(|_| "Некоректний рік.".to_string())?;
+            let year = args[0]
+                .parse::<i32>()
+                .map_err(|_| "Некоректний рік.".to_string())?;
             let q = args[1]
                 .trim()
                 .trim_start_matches(['Q', 'q'])
@@ -878,5 +1770,8 @@ fn parse_year_quarter(args: &[&str]) -> Result<(i32, u32), String> {
 
 async fn send_err(state: &AppState, chat_id: i64, msg: &str) {
     let formatted = format!("⚠️ {}", escape_html(msg));
-    let _ = state.tg.send_message(chat_id, &formatted, Some("HTML"), None).await;
+    let _ = state
+        .tg
+        .send_message(chat_id, &formatted, Some("HTML"), None)
+        .await;
 }
