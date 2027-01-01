@@ -1,3 +1,4 @@
+mod autofill;
 mod bot;
 mod config;
 mod crypto;

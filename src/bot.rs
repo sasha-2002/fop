@@ -4,6 +4,10 @@ use serde_json::json;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+use crate::autofill::{
+    extract_ok5_identity, parse_gemini_autofill_json, parse_requisites_from_text,
+    parse_vytyah_ep_text, AutofillPayload,
+};
 use crate::config::Config;
 use crate::crypto::TokenCipher;
 use crate::db::{
@@ -91,7 +95,7 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         }
     };
 
-    // Handle uploaded PDF documents (e.g. ОК-5 certificate from Diia/PFU)
+    // Handle uploaded PDF documents (ОК-5, Витяг ЄП, or requisites PDF)
     if let Some(doc) = msg.document.clone() {
         let is_pdf = doc
             .mime_type
@@ -104,7 +108,15 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
                 .map(|n| n.to_lowercase().ends_with(".pdf"))
                 .unwrap_or(false);
         if is_pdf {
-            handle_ok5_pdf(&state, &user, &doc).await;
+            handle_pdf_document(&state, &user, &doc).await;
+            return;
+        }
+    }
+
+    // Handle uploaded screenshots/photos (tax requisites or certificate screenshot)
+    if let Some(photos) = msg.photo.clone() {
+        if let Some(best) = photos.iter().max_by_key(|p| p.file_size.unwrap_or(0)) {
+            handle_photo_autofill(&state, &user, &best.file_id).await;
             return;
         }
     }
@@ -164,6 +176,19 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             return;
         }
         handle_taxpayer_profile_input(&state, &user, &raw_text).await;
+        return;
+    }
+
+    if user.pending_action == "awaiting_req_autofill" {
+        if raw_text.eq_ignore_ascii_case("/cancel") {
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(chat_id, "Автозаповнення скасовано.", None, Some(main_keyboard()))
+                .await;
+            return;
+        }
+        handle_req_autofill_text(&state, &user, &raw_text).await;
         return;
     }
 
@@ -361,6 +386,62 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
         "cb:profile_menu" => {
             send_profile_menu(&state, &user, Some(message_id)).await;
         }
+        "cb:autofill_menu" => {
+            let _ = state.db.set_pending_action(user_id, "");
+            send_autofill_menu(&state, &user, Some(message_id)).await;
+        }
+        "cb:upload_ok5_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "");
+            let text = "<b>🛡 Завантаж PDF-довідку ОК-5</b>\n\n\
+                1. У Дії: <i>Послуги → Довідки та витяги → ОК-5</i> (або на portal.pfu.gov.ua).\n\
+                2. Перешли або прикріпи PDF-файл прямо сюди в чат.\n\n\
+                Я автоматично:\n\
+                • перевірю сплату ЄСВ за всі 12 місяців;\n\
+                • підтягну твої <b>ПІБ</b> та <b>ІПН</b> у профіль для XML.";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "⬅️ Назад", "callback_data": "cb:autofill_menu" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:upload_vytyah_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "");
+            let text = "<b>📋 Завантаж PDF Витяг платника ЄП</b>\n\n\
+                1. У Дії або на <i>cabinet.tax.gov.ua</i> завантаж <b>Витяг з реєстру платників єдиного податку</b> (PDF).\n\
+                2. Перешли або прикріпи PDF-файл прямо сюди в чат.\n\n\
+                Я автоматично заповню:\n\
+                • <b>ПІБ</b>, <b>ІПН</b>, <b>групу ФОП</b>, <b>ставку</b>, <b>КВЕД</b> і (якщо вказано) <b>код ДПІ</b>.";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "⬅️ Назад", "callback_data": "cb:autofill_menu" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:upload_req_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "awaiting_req_autofill");
+            let text = "<b>📸 Завантаж скріншот або текст реквізитів</b>\n\n\
+                Відкрий <i>cabinet.tax.gov.ua → Стан розрахунків з бюджетом</i> (або реквізити у Дії) та просто надішли сюди:\n\
+                • <b>скріншот</b> (фото) з IBAN / ЄДРПОУ, АБО\n\
+                • <b>скопійований текст</b> із рахунками ЄП / ВЗ / ЄСВ.\n\n\
+                Я сам розберу всі рахунки і збережу їх для генерації НБУ QR-кодів!";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:autofill_menu" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, text, Some("HTML"), Some(markup))
+                .await;
+        }
         "cb:profile_prompt" => {
             let _ = state.db.set_pending_action(user_id, "awaiting_taxpayer_profile");
             let text = "<b>🪪 Профіль платника для XML (F0103309)</b>\n\n\
@@ -379,6 +460,9 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
                 .tg
                 .edit_message_text(chat_id, message_id, &text, Some("HTML"), Some(markup))
                 .await;
+        }
+        "cb:pay_decl_current" => {
+            cmd_pay(&state, &user, &[]).await;
         }
         other if other.starts_with("cb:pay_decl:") => {
             let rest = &other["cb:pay_decl:".len()..];
@@ -531,6 +615,7 @@ async fn cmd_start(state: &AppState, user: &UserSettings) {
     let markup = json!({
         "inline_keyboard": [
             [{ "text": "🏦 Підключити Monobank", "callback_data": "cb:mono_menu" }],
+            [{ "text": "📄 Автозаповнити з довідок / фото", "callback_data": "cb:autofill_menu" }],
             [{ "text": "⚙️ Налаштувати ФОП (група, ставка, ЄСВ)", "callback_data": "cb:settings" }],
             [{ "text": "❓ Як це працює", "callback_data": "cb:help" }]
         ]
@@ -558,7 +643,7 @@ async fn cmd_help(state: &AppState, chat_id: i64) {
         /deadlines — графік подачі, сплати та ЄСВ / ОК-5\n\
         /export [рік] — завантажити CSV книгу доходів\n\
         /clear — скинути контекст AI-чату\n\n\
-        🛡 <b>Перевірка ЄСВ (ОК-5):</b> просто перешли мені PDF-довідку <b>ОК-5</b> з Дії або portal.pfu.gov.ua — я автоматично перевірю всі 12 місяців.\n\
+        🛡 <b>Автозаповнення з довідок / фото:</b> натисни /settings → <i>Автозаповнення з довідок / фото</i> або просто кинь у чат PDF (<b>ОК-5</b> / <b>Витяг ЄП</b>) чи <b>скріншот реквізитів</b> із Дії / cabinet.tax.gov.ua.\n\
         💬 Будь-яке звичайне повідомлення — запитання до <b>AI-бухгалтера (Gemini)</b>.";
 
     let _ = state
@@ -616,6 +701,7 @@ async fn send_settings_message(
     let markup = json!({
         "inline_keyboard": [
             [{ "text": "🏦 Monobank (підключити / статус)", "callback_data": "cb:mono_menu" }],
+            [{ "text": "📄 Автозаповнити з довідок / фото", "callback_data": "cb:autofill_menu" }],
             [
                 { "text": "💳 Реквізити податків (IBAN)", "callback_data": "cb:req_menu" },
                 { "text": "🪪 Профіль для XML", "callback_data": "cb:profile_menu" }
@@ -1229,6 +1315,7 @@ async fn send_requisites_menu(state: &AppState, user: &UserSettings, edit_messag
     );
     let markup = json!({
         "inline_keyboard": [
+            [{ "text": "📸 Завантажити скріншот / текст реквізитів", "callback_data": "cb:upload_req_prompt" }],
             [{ "text": "ЄП — задати/оновити IBAN", "callback_data": "cb:set_req:ep" }],
             [{ "text": "ВЗ — задати/оновити IBAN", "callback_data": "cb:set_req:vz" }],
             [{ "text": "ЄСВ — задати/оновити IBAN", "callback_data": "cb:set_req:esv" }],
@@ -1262,7 +1349,8 @@ async fn send_profile_menu(state: &AppState, user: &UserSettings, edit_message_i
     );
     let markup = json!({
         "inline_keyboard": [
-            [{ "text": "✏️ Заповнити / оновити профіль", "callback_data": "cb:profile_prompt" }],
+            [{ "text": "📄 Автозаповнити з PDF (ОК-5 / Витяг ЄП)", "callback_data": "cb:autofill_menu" }],
+            [{ "text": "✏️ Заповнити / оновити профіль вручну", "callback_data": "cb:profile_prompt" }],
             [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
         ]
     });
@@ -1565,10 +1653,242 @@ async fn cmd_xml(state: &AppState, user: &UserSettings, args: &[&str]) {
     }
 }
 
-async fn handle_ok5_pdf(state: &AppState, user: &UserSettings, doc: &Document) {
+async fn send_autofill_menu(state: &AppState, user: &UserSettings, edit_message_id: Option<i64>) {
+    let text = "<b>📄 Автозаповнення з довідок / скріншоту</b>\n\n\
+        Обери, що хочеш завантажити прямо в чат — я сам розпізнаю і збережу дані:\n\n\
+        • <b>ОК-5 (PDF)</b> — перевірка ЄСВ за 12 міс. + ПІБ і ІПН\n\
+        • <b>Витяг ЄП (PDF)</b> — ПІБ, ІПН, група, ставка, КВЕД\n\
+        • <b>Скріншот / текст реквізитів</b> — IBAN і ЄДРПОУ для ЄП, ВЗ, ЄСВ";
+
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "🛡 Завантажити ОК-5 (PDF)", "callback_data": "cb:upload_ok5_prompt" }],
+            [{ "text": "📋 Завантажити Витяг ЄП (PDF)", "callback_data": "cb:upload_vytyah_prompt" }],
+            [{ "text": "📸 Скріншот / текст реквізитів (IBAN)", "callback_data": "cb:upload_req_prompt" }],
+            [{ "text": "⬅️ Назад до налаштувань", "callback_data": "cb:settings" }]
+        ]
+    });
+
+    if let Some(mid) = edit_message_id {
+        let _ = state
+            .tg
+            .edit_message_text(user.chat_id, mid, text, Some("HTML"), Some(markup))
+            .await;
+    } else {
+        let _ = state
+            .tg
+            .send_message(user.chat_id, text, Some("HTML"), Some(markup))
+            .await;
+    }
+}
+
+async fn apply_autofill_payload(
+    state: &AppState,
+    user: &UserSettings,
+    payload: &AutofillPayload,
+) -> Vec<String> {
+    let mut updated = Vec::new();
+
+    // Merge profile (only overwrite empty fields or replace with newly extracted non-empty values)
+    let new_name = if !payload.profile.full_name.is_empty() {
+        payload.profile.full_name.clone()
+    } else {
+        user.full_name.clone()
+    };
+    let new_tin = if !payload.profile.tin.is_empty() {
+        payload.profile.tin.clone()
+    } else {
+        user.tin.clone()
+    };
+    let new_sti = if !payload.profile.sti_code.is_empty() {
+        payload.profile.sti_code.clone()
+    } else {
+        user.sti_code.clone()
+    };
+    let new_kved = if !payload.profile.kved.is_empty() {
+        payload.profile.kved.clone()
+    } else {
+        user.kved.clone()
+    };
+
+    if new_name != user.full_name
+        || new_tin != user.tin
+        || new_sti != user.sti_code
+        || new_kved != user.kved
+    {
+        if state
+            .db
+            .set_taxpayer_profile(user.user_id, &new_name, &new_tin, &new_sti, &new_kved)
+            .is_ok()
+        {
+            if !payload.profile.full_name.is_empty() && payload.profile.full_name != user.full_name {
+                updated.push(format!("ПІБ: {}", escape_html(&payload.profile.full_name)));
+            }
+            if !payload.profile.tin.is_empty() && payload.profile.tin != user.tin {
+                updated.push(format!("ІПН: <code>{}</code>", payload.profile.tin));
+            }
+            if !payload.profile.sti_code.is_empty() && payload.profile.sti_code != user.sti_code {
+                updated.push(format!("Код ДПІ: <code>{}</code>", payload.profile.sti_code));
+            }
+            if !payload.profile.kved.is_empty() && payload.profile.kved != user.kved {
+                updated.push(format!("КВЕД: <code>{}</code>", payload.profile.kved));
+            }
+        }
+    }
+
+    for req in &payload.requisites {
+        if state
+            .db
+            .set_tax_requisite(user.user_id, &req.kind, &req.iban, &req.edrpou, &req.name)
+            .is_ok()
+        {
+            updated.push(format!(
+                "Реквізити <b>{}</b>: <code>{}</code> (ЄДРПОУ {})",
+                tax_kind_label(&req.kind),
+                req.iban,
+                req.edrpou
+            ));
+        }
+    }
+
+    updated
+}
+
+async fn handle_photo_autofill(state: &AppState, user: &UserSettings, file_id: &str) {
+    let Some(gemini) = state.gemini.as_ref() else {
+        send_err(
+            state,
+            user.chat_id,
+            "Розпізнавання скріншотів потребує GEMINI_API_KEY. Надішли реквізити текстом.",
+        )
+        .await;
+        return;
+    };
+
     let _ = state
         .tg
-        .send_message(user.chat_id, "📄 Отримав PDF. Перевіряю довідку ОК-5...", None, None)
+        .send_message(user.chat_id, "🔍 Аналізую скріншот...", None, None)
+        .await;
+
+    let file_path = match state.tg.get_file(file_id).await {
+        Ok(p) => p,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Не вдалося отримати фото: {}", e)).await;
+            return;
+        }
+    };
+    let bytes = match state.tg.download_file(&file_path).await {
+        Ok(b) => b,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Не вдалося завантажити фото: {}", e)).await;
+            return;
+        }
+    };
+
+    let mime = if file_path.to_lowercase().ends_with(".png") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+
+    let raw_json = match gemini.extract_autofill_json(None, Some((&bytes, mime))).await {
+        Ok(j) => j,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Не вдалося розпізнати зображення: {}", e))
+                .await;
+            return;
+        }
+    };
+
+    let payload = match parse_gemini_autofill_json(&raw_json) {
+        Ok(p) => p,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Помилка розбору даних зі скріншоту: {}", e))
+                .await;
+            return;
+        }
+    };
+
+    let updated = apply_autofill_payload(state, user, &payload).await;
+    let _ = state.db.set_pending_action(user.user_id, "");
+
+    if updated.is_empty() {
+        send_err(
+            state,
+            user.chat_id,
+            "Не вдалося знайти валідні реквізити (IBAN/ЄДРПОУ) або дані профілю на цьому зображенні.",
+        )
+        .await;
+        return;
+    }
+
+    let text = format!(
+        "<b>✅ Автоматично розпізнано та збережено:</b>\n\n• {}",
+        updated.join("\n• ")
+    );
+    let markup = json!({
+        "inline_keyboard": [
+            [
+                { "text": "💳 Оплатити (НБУ QR)", "callback_data": "cb:pay_decl_current" },
+                { "text": "⚙️ Налаштування", "callback_data": "cb:settings" }
+            ]
+        ]
+    });
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+async fn handle_req_autofill_text(state: &AppState, user: &UserSettings, raw_text: &str) {
+    let mut reqs = parse_requisites_from_text(raw_text);
+    let mut payload = AutofillPayload {
+        profile: Default::default(),
+        requisites: std::mem::take(&mut reqs),
+    };
+
+    if payload.requisites.is_empty() {
+        if let Some(gemini) = state.gemini.as_ref() {
+            if let Ok(raw_json) = gemini.extract_autofill_json(Some(raw_text), None).await {
+                if let Ok(ai_payload) = parse_gemini_autofill_json(&raw_json) {
+                    payload = ai_payload;
+                }
+            }
+        }
+    }
+
+    let updated = apply_autofill_payload(state, user, &payload).await;
+    let _ = state.db.set_pending_action(user.user_id, "");
+
+    if updated.is_empty() {
+        send_err(
+            state,
+            user.chat_id,
+            "Не знайшов валідних IBAN/ЄДРПОУ у цьому тексті. Спробуй скопіювати повний блок реквізитів або надіслати скріншот.",
+        )
+        .await;
+        return;
+    }
+
+    let text = format!(
+        "<b>✅ Автоматично збережено:</b>\n\n• {}",
+        updated.join("\n• ")
+    );
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "⚙️ Налаштування", "callback_data": "cb:settings" }]
+        ]
+    });
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+async fn handle_pdf_document(state: &AppState, user: &UserSettings, doc: &Document) {
+    let _ = state
+        .tg
+        .send_message(user.chat_id, "📄 Отримав PDF. Аналізую документ...", None, None)
         .await;
 
     if doc.file_size.unwrap_or(0) > 10 * 1024 * 1024 {
@@ -1598,26 +1918,158 @@ async fn handle_ok5_pdf(state: &AppState, user: &UserSettings, doc: &Document) {
         }
     };
 
-    let (rep_year, _, _) = active_reporting_quarter(kyiv_now().date_naive());
-    match parse_ok5_text(&text, Some(rep_year)) {
-        Ok(report) => {
-            let msg = format_ok5_report(&report, user.esv_monthly_uah);
-            let markup = if report.missing_months.is_empty() && !user.esv_exempt {
-                Some(json!({
-                    "inline_keyboard": [
-                        [{ "text": "🛡 Увімкнути звільнення від ЄСВ", "callback_data": "cb:set_esv:1" }]
-                    ]
-                }))
-            } else {
-                None
+    // 1. Check if this PDF is Витяг з реєстру платників ЄП
+    if let Ok(vytyah) = parse_vytyah_ep_text(&text) {
+        let mut updates = Vec::new();
+        let new_name = vytyah.full_name.clone().unwrap_or_else(|| user.full_name.clone());
+        let new_tin = vytyah.tin.clone().unwrap_or_else(|| user.tin.clone());
+        let new_sti = vytyah.sti_code.clone().unwrap_or_else(|| user.sti_code.clone());
+        let new_kved = vytyah.kved.clone().unwrap_or_else(|| user.kved.clone());
+
+        if state
+            .db
+            .set_taxpayer_profile(user.user_id, &new_name, &new_tin, &new_sti, &new_kved)
+            .is_ok()
+        {
+            if let Some(n) = &vytyah.full_name {
+                updates.push(format!("ПІБ: <b>{}</b>", escape_html(n)));
+            }
+            if let Some(t) = &vytyah.tin {
+                updates.push(format!("ІПН: <code>{}</code>", t));
+            }
+            if let Some(s) = &vytyah.sti_code {
+                updates.push(format!("Код ДПІ: <code>{}</code>", s));
+            }
+            if let Some(k) = &vytyah.kved {
+                updates.push(format!("КВЕД: <code>{}</code>", k));
+            }
+        }
+
+        if let Some(grp) = vytyah.fop_group {
+            let (vat, ep, vz, limit) = match grp {
+                1 => (false, 0.0, 0.0, DEFAULT_LIMIT_GROUP_1),
+                2 => (false, 0.0, 0.0, DEFAULT_LIMIT_GROUP_2),
+                _ => {
+                    let ep = vytyah.ep_percent.unwrap_or(5.0);
+                    let vat = vytyah.vat_payer.unwrap_or(ep == 3.0);
+                    (vat, ep, 1.0, DEFAULT_LIMIT_GROUP_3)
+                }
             };
+            if state
+                .db
+                .set_fop_profile(user.user_id, grp, vat, ep, vz, limit)
+                .is_ok()
+            {
+                updates.push(format!(
+                    "Група/ставка: <b>{} гр. ({:.0}% ЄП{})</b>",
+                    grp,
+                    ep,
+                    if vat { " + ПДВ" } else { ", без ПДВ" }
+                ));
+            }
+        }
+
+        let msg = if updates.is_empty() {
+            "📋 Розпізнав Витяг платника ЄП, але нових полів для заповнення не знайдено.".to_string()
+        } else {
+            format!(
+                "<b>✅ Витяг платника ЄП оброблено!</b>\n\nАвтоматично заповнено:\n• {}",
+                updates.join("\n• ")
+            )
+        };
+        let markup = json!({
+            "inline_keyboard": [
+                [{ "text": "⚙️ Налаштування", "callback_data": "cb:settings" }]
+            ]
+        });
+        let _ = state
+            .tg
+            .send_message(user.chat_id, &msg, Some("HTML"), Some(markup))
+            .await;
+        return;
+    }
+
+    // 2. Check if this PDF is ОК-5 (ESV check + auto-fill ПІБ & ІПН)
+    let (rep_year, _, _) = active_reporting_quarter(kyiv_now().date_naive());
+    if let Ok(report) = parse_ok5_text(&text, Some(rep_year)) {
+        let mut msg = format_ok5_report(&report, user.esv_monthly_uah);
+        let (found_name, found_tin) = extract_ok5_identity(&text);
+        let mut auto_fields = Vec::new();
+        let new_name = if user.full_name.is_empty() {
+            if let Some(n) = &found_name {
+                auto_fields.push(format!("ПІБ: {}", escape_html(n)));
+                n.clone()
+            } else {
+                user.full_name.clone()
+            }
+        } else {
+            user.full_name.clone()
+        };
+        let new_tin = if user.tin.is_empty() {
+            if let Some(t) = &found_tin {
+                auto_fields.push(format!("ІПН: <code>{}</code>", t));
+                t.clone()
+            } else {
+                user.tin.clone()
+            }
+        } else {
+            user.tin.clone()
+        };
+        if !auto_fields.is_empty() {
+            if state
+                .db
+                .set_taxpayer_profile(user.user_id, &new_name, &new_tin, &user.sti_code, &user.kved)
+                .is_ok()
+            {
+                msg.push_str(&format!(
+                    "\n\n<b>✅ Автоматично підтягнуто у профіль:</b> {}",
+                    auto_fields.join(", ")
+                ));
+            }
+        }
+        let markup = if report.missing_months.is_empty() && !user.esv_exempt {
+            Some(json!({
+                "inline_keyboard": [
+                    [{ "text": "🛡 Увімкнути звільнення від ЄСВ", "callback_data": "cb:set_esv:1" }]
+                ]
+            }))
+        } else {
+            None
+        };
+        let _ = state
+            .tg
+            .send_message(user.chat_id, &msg, Some("HTML"), markup)
+            .await;
+        return;
+    }
+
+    // 3. Fallback: try parsing IBAN requisites from PDF
+    let reqs = parse_requisites_from_text(&text);
+    if !reqs.is_empty() {
+        let payload = AutofillPayload {
+            profile: Default::default(),
+            requisites: reqs,
+        };
+        let updated = apply_autofill_payload(state, user, &payload).await;
+        if !updated.is_empty() {
+            let msg = format!(
+                "<b>✅ Реквізити з PDF збережено:</b>\n\n• {}",
+                updated.join("\n• ")
+            );
             let _ = state
                 .tg
-                .send_message(user.chat_id, &msg, Some("HTML"), markup)
+                .send_message(user.chat_id, &msg, Some("HTML"), None)
                 .await;
+            return;
         }
-        Err(e) => send_err(state, user.chat_id, &e.to_string()).await,
     }
+
+    send_err(
+        state,
+        user.chat_id,
+        "Не вдалося розпізнати тип PDF (очікується довідка ОК-5, Витяг ЄП або файл із реквізитами IBAN).",
+    )
+    .await;
 }
 
 async fn cmd_sync(state: Arc<AppState>, user: UserSettings, args: &[&str]) {

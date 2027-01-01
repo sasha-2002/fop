@@ -46,6 +46,14 @@ pub struct Message {
     pub from: Option<User>,
     pub text: Option<String>,
     pub document: Option<Document>,
+    pub photo: Option<Vec<PhotoSize>>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct PhotoSize {
+    pub file_id: String,
+    #[serde(default)]
+    pub file_size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

@@ -1,5 +1,8 @@
 use anyhow::{anyhow, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::time::Duration;
 
 use crate::db::{ChatMessage, UserSettings};
@@ -177,6 +180,94 @@ impl GeminiClient {
 
         if text.is_empty() {
             return Err(anyhow!("Gemini API returned empty answer"));
+        }
+
+        Ok(text)
+    }
+
+    pub async fn extract_autofill_json(
+        &self,
+        text_opt: Option<&str>,
+        image_opt: Option<(&[u8], &str)>,
+    ) -> Result<String> {
+        let prompt = "Ти — точний парсер українських податкових документів та банківських реквізитів.\n\
+Витягни з наданого зображення або тексту дані ФОП і/або бюджетні реквізити для сплати податків.\n\
+Правила визначення kind у requisites:\n\
+- код 18050400 або згадка 'єдиний податок' / 'єдиного податку' / 'ЄП' -> \"ep\"\n\
+- код 11011700 або згадка 'військовий збір' / 'військового збору' / 'ВЗ' -> \"vz\"\n\
+- код 71040000 або '/204' або 'єдиний внесок' / 'ЄСВ' -> \"esv\"\n\
+IBAN повертай без пробілів (29 символів, починається з UA).\n\
+ЄДРПОУ — 8 цифр (або 10 цифр РНОКПП).\n\
+ІПН (tin) — 10 цифр.\n\
+Код ДПІ (sti_code) — 4 цифри.\n\
+КВЕД — формат XX.XX.\n\
+Якщо поле відсутнє — залиш порожній рядок \"\".\n\
+Поверни ВИКЛЮЧНО валідний JSON без пояснень та без markdown-блоків:\n\
+{\"profile\":{\"full_name\":\"\",\"tin\":\"\",\"sti_code\":\"\",\"kved\":\"\"},\"requisites\":[{\"kind\":\"ep\",\"iban\":\"\",\"edrpou\":\"\",\"name\":\"\"}]}";
+
+        let mut parts = vec![json!({ "text": prompt })];
+        if let Some(t) = text_opt {
+            parts.push(json!({ "text": format!("Текст:\n{}", t) }));
+        }
+        if let Some((bytes, mime_type)) = image_opt {
+            let b64 = STANDARD.encode(bytes);
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": mime_type,
+                    "data": b64
+                }
+            }));
+        }
+
+        let payload = json!({
+            "contents": [{ "role": "user", "parts": parts }],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 1000,
+                "responseMimeType": "application/json"
+            }
+        });
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+            self.model
+        );
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("x-goog-api-key", &self.api_key)
+            .json(&payload)
+            .send()
+            .await
+            .context("Failed to send autofill request to Gemini API")?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Gemini API HTTP {}: {}", status, body));
+        }
+
+        let parsed: GenerateResponse =
+            serde_json::from_str(&body).context("Failed to parse Gemini autofill response")?;
+
+        let text = parsed
+            .candidates
+            .first()
+            .and_then(|c| c.content.as_ref())
+            .map(|c| {
+                c.parts
+                    .iter()
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if text.is_empty() {
+            return Err(anyhow!("Gemini API returned empty JSON"));
         }
 
         Ok(text)
