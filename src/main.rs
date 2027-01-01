@@ -3,6 +3,7 @@ mod bot;
 mod config;
 mod crypto;
 mod db;
+mod dps;
 mod gemini;
 mod monobank;
 mod nbu;
@@ -93,6 +94,7 @@ async fn main() -> Result<()> {
         cipher,
         gemini,
         tg,
+        ephemeral_keps: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
 
     scheduler::spawn_background_tasks(state.clone());

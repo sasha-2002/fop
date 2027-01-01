@@ -1,0 +1,10 @@
+{
+  "name": "fop-bot-kep-helper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ephemeral in-RAM DSTU 4145 KEP signer for cabinet.tax.gov.ua",
+  "dependencies": {
+    "gost89": "^0.1.12",
+    "jkurwa": "^1.23.2"
+  }
+}

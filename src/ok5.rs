@@ -387,7 +387,11 @@ fn line_indicates_paid(line_lower: &str, month_name: &str, year_str: &str) -> bo
     has_positive_amount
 }
 
-pub fn format_ok5_report(report: &Ok5Report, esv_monthly_uah: f64) -> String {
+pub fn format_ok5_report(
+    report: &Ok5Report,
+    esv_monthly_uah: f64,
+    esv_overpayment_uah: f64,
+) -> String {
     let mut out = format!(
         "<b>🛡 Перевірка довідки ОК-5 за {} рік</b>\n\n",
         report.year
@@ -427,12 +431,26 @@ pub fn format_ok5_report(report: &Ok5Report, esv_monthly_uah: f64) -> String {
             .collect();
         let est_due = round2(report.missing_months.len() as f64 * esv_monthly_uah);
         out.push_str(&format!(
-            "\n<b>Увага! Немає оплати за {} міс.:</b> {}\n\
-            Орієнтовно потрібно доплатити ЄСВ за себе: <b>{}</b> та подати Додаток 1 із цими місяцями.",
+            "\n<b>Увага! Немає оплати за {} міс.:</b> {}\nПотрібно за ці місяці: <b>{}</b>",
             report.missing_months.len(),
             missing_names.join(", "),
             format_uah(est_due)
         ));
+        if esv_overpayment_uah > 0.0 {
+            let remaining = round2((est_due - esv_overpayment_uah).max(0.0));
+            out.push_str(&format!(
+                "\nПереплата ЄСВ у ДПС: <b>{}</b>\nЗалишилось доплатити: <b>{}</b>",
+                format_uah(esv_overpayment_uah),
+                format_uah(remaining)
+            ));
+            if remaining <= 0.0 {
+                out.push_str("\n✅ <b>Переплата в ДПС повністю покриває ці місяці</b> — доплачувати нічого не треба, лише подай Додаток 1!");
+            } else {
+                out.push_str("\nПодай Додаток 1 із цими місяцями та доплати залишок.");
+            }
+        } else {
+            out.push_str(" та подати Додаток 1 із цими місяцями.");
+        }
     }
 
     out.push_str(

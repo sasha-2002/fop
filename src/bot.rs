@@ -1,7 +1,10 @@
 use chrono::{NaiveDate, TimeZone, Utc};
 use chrono_tz::Europe::Kyiv;
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::autofill::{
@@ -14,6 +17,7 @@ use crate::db::{
     Db, NewTransaction, UserSettings, DEFAULT_LIMIT_GROUP_1, DEFAULT_LIMIT_GROUP_2,
     DEFAULT_LIMIT_GROUP_3,
 };
+use crate::dps::{fetch_dps_cabinet, sign_kep_in_ram, DEFAULT_KEP_HELPER_PATH};
 use crate::gemini::GeminiClient;
 use crate::monobank::{MonobankService, SyncMode};
 use crate::nbu::{currency_label, parse_currency_code, NbuClient};
@@ -29,6 +33,11 @@ use crate::telegram::{
 };
 use crate::xml_decl::generate_f0103309_xml;
 
+pub struct EphemeralKep {
+    pub key_bytes: Vec<u8>,
+    pub created_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
@@ -38,6 +47,7 @@ pub struct AppState {
     pub cipher: TokenCipher,
     pub gemini: Option<GeminiClient>,
     pub tg: TelegramClient,
+    pub ephemeral_keps: Arc<Mutex<HashMap<i64, EphemeralKep>>>,
 }
 
 pub fn bot_commands() -> Vec<BotCommand> {
@@ -94,6 +104,35 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             return;
         }
     };
+
+    // Handle ephemeral KEP file upload BEFORE normal PDF/ZIP handlers
+    if user.pending_action == "awaiting_kep_file" {
+        if let Some(doc) = msg.document.clone() {
+            state.tg.delete_message(chat_id, message_id).await;
+            handle_kep_file_upload(&state, &user, &doc).await;
+            return;
+        }
+        let raw_cancel = msg.text.as_deref().unwrap_or("").trim();
+        if raw_cancel.eq_ignore_ascii_case("/cancel") {
+            let mut map = state.ephemeral_keps.lock().await;
+            if let Some(mut old) = map.remove(&user_id) {
+                old.key_bytes.fill(0);
+            }
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(chat_id, "Вхід через КЕП скасовано.", None, Some(main_keyboard()))
+                .await;
+            return;
+        }
+        send_err(
+            &state,
+            chat_id,
+            "Надішли файлом свій КЕП (наприклад .jks, Key-6.dat, .pfx, .pk8, .zs2) або /cancel.",
+        )
+        .await;
+        return;
+    }
 
     // Handle uploaded PDF or ZIP documents (ОК-5, Витяг ЄП, or requisites PDF/ZIP from Diia/PFU)
     if let Some(doc) = msg.document.clone() {
@@ -172,6 +211,43 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             return;
         }
         handle_taxpayer_profile_input(&state, &user, &raw_text).await;
+        return;
+    }
+
+    if user.pending_action == "awaiting_kep_password" {
+        // Delete password message from chat immediately
+        state.tg.delete_message(chat_id, message_id).await;
+        if raw_text.eq_ignore_ascii_case("/cancel") {
+            let mut map = state.ephemeral_keps.lock().await;
+            if let Some(mut old) = map.remove(&user_id) {
+                old.key_bytes.fill(0);
+            }
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(
+                    chat_id,
+                    "Вхід через КЕП скасовано. Ключ стерто з оперативної пам'яті.",
+                    None,
+                    Some(main_keyboard()),
+                )
+                .await;
+            return;
+        }
+        handle_kep_password_input(&state, &user, &raw_text).await;
+        return;
+    }
+
+    if user.pending_action == "awaiting_esv_overpay" {
+        if raw_text.eq_ignore_ascii_case("/cancel") {
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(chat_id, "Зміну переплати ЄСВ скасовано.", None, Some(main_keyboard()))
+                .await;
+            return;
+        }
+        handle_esv_overpay_input(&state, &user, &raw_text).await;
         return;
     }
 
@@ -372,6 +448,44 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
             let markup = json!({
                 "inline_keyboard": [
                     [{ "text": "❌ Скасувати", "callback_data": "cb:req_menu" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, &text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:dps_kep_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "awaiting_kep_file");
+            let text = "<b>🔑 Автопідтяг із кабінету ДПС (одноразовий КЕП у RAM)</b>\n\n\
+                Бот сам зайде в <code>cabinet.tax.gov.ua</code> і завантажить:\n\
+                • <b>Профіль:</b> ПІБ, ІПН, код ДПІ, КВЕД, групу і ставку\n\
+                • <b>Бюджетні IBAN-рахунки</b> для ЄП, ВЗ та ЄСВ\n\
+                • <b>Стан розрахунків:</b> переплати й борги (зокрема переплату по ЄСВ!)\n\n\
+                🔒 <b>Безпека:</b> файл ключа і пароль <b>НЕ зберігаються на диску</b> — обидва повідомлення миттєво видаляються з чату, ключ використовується лише в оперативній пам'яті (TTL 3 хв) і одразу стирається після запиту.\n\n\
+                <b>Крок 1/2:</b> надішли файл свого КЕП (<code>.jks</code>, <code>Key-6.dat</code>, <code>.pfx</code>, <code>.pk8</code>, <code>.zs2</code>).";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:cancel_action" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:esv_overpay_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "awaiting_esv_overpay");
+            let text = format!(
+                "<b>💰 Переплата ЄСВ у ДПС</b>\n\n\
+                Поточне значення: <b>{}</b>\n\n\
+                Надішли суму переплати по ЄСВ у гривнях (наприклад: <code>11414.04</code> або <code>0</code>).\n\
+                Вона автоматично відніматиметься при перевірці ОК-5 і в <code>/pay</code>.",
+                format_uah(user.esv_overpayment_uah)
+            );
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:esv_menu" }]
                 ]
             });
             let _ = state
@@ -611,6 +725,7 @@ async fn cmd_start(state: &AppState, user: &UserSettings) {
     let markup = json!({
         "inline_keyboard": [
             [{ "text": "🏦 Підключити Monobank", "callback_data": "cb:mono_menu" }],
+            [{ "text": "🔑 Кабінет ДПС (КЕП — автопідтяг усього)", "callback_data": "cb:dps_kep_prompt" }],
             [{ "text": "📄 Автозаповнити з довідок / фото", "callback_data": "cb:autofill_menu" }],
             [{ "text": "⚙️ Налаштувати ФОП (група, ставка, ЄСВ)", "callback_data": "cb:settings" }],
             [{ "text": "❓ Як це працює", "callback_data": "cb:help" }]
@@ -697,6 +812,7 @@ async fn send_settings_message(
     let markup = json!({
         "inline_keyboard": [
             [{ "text": "🏦 Monobank (підключити / статус)", "callback_data": "cb:mono_menu" }],
+            [{ "text": "🔑 Кабінет ДПС (КЕП — автопідтяг усього)", "callback_data": "cb:dps_kep_prompt" }],
             [{ "text": "📄 Автозаповнити з довідок / фото", "callback_data": "cb:autofill_menu" }],
             [
                 { "text": "💳 Реквізити податків (IBAN)", "callback_data": "cb:req_menu" },
@@ -762,14 +878,18 @@ async fn send_esv_menu(state: &AppState, user: &UserSettings, message_id: i64) {
         "Плачу ЄСВ сам"
     };
     let text = format!(
-        "<b>🛡 Статус ЄСВ «за себе»</b>\n\nПоточний вибір: <b>{}</b>\n\n\
+        "<b>🛡 Статус ЄСВ «за себе»</b>\n\n\
+        Поточний вибір: <b>{}</b>\n\
+        Переплата ЄСВ у ДПС: <b>{}</b>\n\n\
         Якщо за тебе мінімальний ЄСВ платить роботодавець або резидент Дія.City (гіг-контракт), чи ти маєш пільгу (пенсіонер / інвалідність) — обери «Звільнений», і бот замість квартальних оплат нагадуватиме перевірити довідку ОК-5 у січні.",
-        cur
+        cur,
+        format_uah(user.esv_overpayment_uah)
     );
     let markup = json!({
         "inline_keyboard": [
             [{ "text": "Плачу ЄСВ сам (5 707.02 грн/кв)", "callback_data": "cb:set_esv:0" }],
             [{ "text": "Звільнений (гіг-контракт / робота / пільга)", "callback_data": "cb:set_esv:1" }],
+            [{ "text": "💰 Задати переплату ЄСВ", "callback_data": "cb:esv_overpay_prompt" }],
             [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
         ]
     });
@@ -1094,9 +1214,15 @@ async fn cmd_status(state: &AppState, user: &UserSettings) {
         format_uah(s.limit_uah),
         format_uah(s.limit_remaining_uah),
         if user.esv_exempt {
-            "звільнений (перевір ОК-5)"
+            if user.esv_overpayment_uah > 0.0 {
+                format!("звільнений (переплата в ДПС: {})", format_uah(user.esv_overpayment_uah))
+            } else {
+                "звільнений (перевір ОК-5)".to_string()
+            }
+        } else if user.esv_overpayment_uah > 0.0 {
+            format!("платить сам (переплата в ДПС: {})", format_uah(user.esv_overpayment_uah))
         } else {
-            "потрібна сплата щоквартально"
+            "потрібна сплата щоквартально".to_string()
         },
         cur_quarter_note,
         next_deadline,
@@ -1493,13 +1619,30 @@ async fn cmd_pay(state: &AppState, user: &UserSettings, args: &[&str]) {
 
     if !user.esv_exempt {
         let esv_q = round2(user.esv_monthly_uah * 3.0);
-        if esv_q > 0.0 {
+        let esv_due = round2((esv_q - user.esv_overpayment_uah).max(0.0));
+        if esv_due > 0.0 {
             payments.push((
                 "esv",
                 format!("ЄСВ за Q{} {}", q, year),
-                esv_q,
+                esv_due,
                 format!("101 Сплата ЄСВ за Q{} {} року", q, year),
             ));
+        } else if esv_q > 0.0 {
+            let _ = state
+                .tg
+                .send_message(
+                    user.chat_id,
+                    &format!(
+                        "✅ <b>ЄСВ за Q{} {} ({})</b> повністю перекривається твоєю переплатою в ДПС (<b>{}</b>) — QR на оплату не потрібен.",
+                        q,
+                        year,
+                        format_uah(esv_q),
+                        format_uah(user.esv_overpayment_uah)
+                    ),
+                    Some("HTML"),
+                    None,
+                )
+                .await;
         }
     }
 
@@ -1658,6 +1801,7 @@ async fn send_autofill_menu(state: &AppState, user: &UserSettings, edit_message_
 
     let markup = json!({
         "inline_keyboard": [
+            [{ "text": "🔑 Кабінет ДПС (КЕП — усе автоматично)", "callback_data": "cb:dps_kep_prompt" }],
             [{ "text": "🛡 Завантажити ОК-5 (PDF / ZIP)", "callback_data": "cb:upload_ok5_prompt" }],
             [{ "text": "📋 Завантажити Витяг ЄП (PDF / ZIP)", "callback_data": "cb:upload_vytyah_prompt" }],
             [{ "text": "📸 Скріншот / текст реквізитів (IBAN)", "callback_data": "cb:upload_req_prompt" }],
@@ -2004,7 +2148,7 @@ async fn handle_pdf_document(state: &AppState, user: &UserSettings, doc: &Docume
     // 2. Check if this PDF is ОК-5 (ESV check + auto-fill ПІБ & ІПН)
     let (rep_year, _, _) = active_reporting_quarter(kyiv_now().date_naive());
     if let Ok(report) = parse_ok5_text(&text, Some(rep_year)) {
-        let mut msg = format_ok5_report(&report, user.esv_monthly_uah);
+        let mut msg = format_ok5_report(&report, user.esv_monthly_uah, user.esv_overpayment_uah);
         let (found_name, found_tin) = extract_ok5_identity(&text);
         let mut auto_fields = Vec::new();
         let new_name = if user.full_name.is_empty() {
@@ -3017,5 +3161,277 @@ async fn send_err(state: &AppState, chat_id: i64, msg: &str) {
     let _ = state
         .tg
         .send_message(chat_id, &formatted, Some("HTML"), None)
+        .await;
+}
+
+async fn handle_kep_file_upload(state: &AppState, user: &UserSettings, doc: &Document) {
+    if doc.file_size.unwrap_or(0) > 2 * 1024 * 1024 {
+        let _ = state.db.set_pending_action(user.user_id, "");
+        send_err(state, user.chat_id, "Файл КЕП завеликий (максимум 2 МБ).").await;
+        return;
+    }
+
+    let file_path = match state.tg.get_file(&doc.file_id).await {
+        Ok(p) => p,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Не вдалося отримати файл КЕП: {}", e)).await;
+            return;
+        }
+    };
+    let bytes = match state.tg.download_file(&file_path).await {
+        Ok(b) => b,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Не вдалося завантажити файл КЕП: {}", e)).await;
+            return;
+        }
+    };
+
+    {
+        let mut map = state.ephemeral_keps.lock().await;
+        map.insert(
+            user.user_id,
+            EphemeralKep {
+                key_bytes: bytes,
+                created_at: Instant::now(),
+            },
+        );
+    }
+    let _ = state.db.set_pending_action(user.user_id, "awaiting_kep_password");
+
+    let _ = state
+        .tg
+        .send_message(
+            user.chat_id,
+            "🔐 <b>Файл КЕП видалено з чату та завантажено лише в оперативну пам'ять (RAM).</b>\n\n\
+            <b>Крок 2/2:</b> надішли пароль від ключа (я миттєво видалю повідомлення, звернусь у <code>cabinet.tax.gov.ua</code> та одразу зітру ключ і пароль).\n\
+            <i>Для скасування: /cancel</i>",
+            Some("HTML"),
+            None,
+        )
+        .await;
+}
+
+async fn handle_kep_password_input(state: &AppState, user: &UserSettings, password: &str) {
+    let _ = state.db.set_pending_action(user.user_id, "");
+
+    let kep_opt = {
+        let mut map = state.ephemeral_keps.lock().await;
+        map.remove(&user.user_id)
+    };
+    let Some(mut kep) = kep_opt else {
+        send_err(
+            state,
+            user.chat_id,
+            "Файл КЕП не знайдено в RAM (можливо, минув таймаут або бот перезапускався). Почни заново через /settings → Кабінет ДПС.",
+        )
+        .await;
+        return;
+    };
+
+    if kep.created_at.elapsed() > Duration::from_secs(180) {
+        kep.key_bytes.fill(0);
+        send_err(
+            state,
+            user.chat_id,
+            "Час очікування пароля (3 хв) вичерпано — ключ стерто з RAM. Спробуй ще раз.",
+        )
+        .await;
+        return;
+    }
+
+    let _ = state
+        .tg
+        .send_message(
+            user.chat_id,
+            "🔐 Пароль видалено з чату. Підписую запит і тягну дані з <code>cabinet.tax.gov.ua</code>...",
+            Some("HTML"),
+            None,
+        )
+        .await;
+
+    let signed_res = sign_kep_in_ram(DEFAULT_KEP_HELPER_PATH, &kep.key_bytes, password, &user.tin).await;
+    // Zero and drop raw key bytes immediately after signing attempt
+    kep.key_bytes.fill(0);
+    drop(kep);
+
+    let signed = match signed_res {
+        Ok(s) => s,
+        Err(e) => {
+            send_err(
+                state,
+                user.chat_id,
+                &format!("{}\n🔒 Ключ і пароль стерто з RAM.", e),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (rep_year, _, _) = active_reporting_quarter(kyiv_now().date_naive());
+    let snap = match fetch_dps_cabinet(&signed.auth_header, rep_year).await {
+        Ok(s) => s,
+        Err(e) => {
+            send_err(
+                state,
+                user.chat_id,
+                &format!("{}\n🔒 Ключ і пароль стерто з RAM.", e),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut summary_lines = Vec::new();
+    let new_name = if !snap.profile.full_name.is_empty() {
+        snap.profile.full_name.clone()
+    } else if !signed.full_name.is_empty() {
+        signed.full_name.clone()
+    } else {
+        user.full_name.clone()
+    };
+    let new_tin = if !snap.profile.tin.is_empty() {
+        snap.profile.tin.clone()
+    } else if !signed.tin.is_empty() {
+        signed.tin.clone()
+    } else {
+        user.tin.clone()
+    };
+    let new_sti = if !snap.profile.sti_code.is_empty() {
+        snap.profile.sti_code.clone()
+    } else {
+        user.sti_code.clone()
+    };
+    let new_kved = if !snap.profile.kved.is_empty() {
+        snap.profile.kved.clone()
+    } else {
+        user.kved.clone()
+    };
+
+    let _ = state
+        .db
+        .set_taxpayer_profile(user.user_id, &new_name, &new_tin, &new_sti, &new_kved);
+    if !new_name.is_empty() {
+        summary_lines.push(format!("ПІБ: <b>{}</b>", escape_html(&new_name)));
+    }
+    if !new_tin.is_empty() {
+        summary_lines.push(format!("ІПН: <code>{}</code>", new_tin));
+    }
+    if !new_sti.is_empty() {
+        summary_lines.push(format!("Код ДПІ: <code>{}</code>", new_sti));
+    }
+    if !snap.profile.kved.is_empty() {
+        summary_lines.push(format!("КВЕД: <code>{}</code>", snap.profile.kved));
+    }
+
+    if let Some(grp) = snap.profile.fop_group {
+        let (vat, ep, vz, limit) = match grp {
+            1 => (false, 0.0, 0.0, DEFAULT_LIMIT_GROUP_1),
+            2 => (false, 0.0, 0.0, DEFAULT_LIMIT_GROUP_2),
+            _ => {
+                let ep = snap.profile.ep_percent.unwrap_or(user.ep_percent);
+                let vat = snap.profile.vat_payer.unwrap_or(ep == 3.0);
+                (vat, ep, 1.0, DEFAULT_LIMIT_GROUP_3)
+            }
+        };
+        let _ = state.db.set_fop_profile(user.user_id, grp, vat, ep, vz, limit);
+        summary_lines.push(format!("Група: <b>{} гр.</b>", grp));
+    }
+
+    for req in &snap.requisites {
+        if state
+            .db
+            .set_tax_requisite(user.user_id, &req.kind, &req.iban, &req.edrpou, &req.name)
+            .is_ok()
+        {
+            summary_lines.push(format!(
+                "IBAN <b>{}</b>: <code>{}</code> (ЄДРПОУ {})",
+                tax_kind_label(&req.kind),
+                req.iban,
+                req.edrpou
+            ));
+        }
+    }
+
+    if snap.esv_overpayment_uah > 0.0 {
+        let _ = state
+            .db
+            .set_esv_overpayment(user.user_id, snap.esv_overpayment_uah);
+        summary_lines.push(format!(
+            "Переплата ЄСВ у ДПС: <b>{}</b>",
+            format_uah(snap.esv_overpayment_uah)
+        ));
+    }
+
+    for b in &snap.balances {
+        if b.debt_uah > 0.0 {
+            summary_lines.push(format!(
+                "⚠️ Борг {}: <b>{}</b>",
+                tax_kind_label(&b.kind),
+                format_uah(b.debt_uah)
+            ));
+        } else if b.kind != "esv" && b.overpayment_uah > 0.0 {
+            summary_lines.push(format!(
+                "Переплата {}: <b>{}</b>",
+                tax_kind_label(&b.kind),
+                format_uah(b.overpayment_uah)
+            ));
+        }
+    }
+
+    let now_str = kyiv_now().format("%Y-%m-%d %H:%M").to_string();
+    let _ = state.db.set_dps_last_sync(user.user_id, &now_str);
+
+    let body = if summary_lines.is_empty() {
+        "Авторизація у ДПС пройшла успішно, але нові реквізити чи баланси не розпарсились (можливо, змінився формат відповіді ДПС).".to_string()
+    } else {
+        format!("• {}", summary_lines.join("\n• "))
+    };
+    let text = format!(
+        "<b>✅ Синхронізація з кабінетом ДПС завершена!</b>\n\n{}\n\n🔒 <i>Ключ і пароль повністю стерто з оперативної пам'яті.</i>",
+        body
+    );
+    let markup = json!({
+        "inline_keyboard": [
+            [
+                { "text": "💳 Оплатити (НБУ QR)", "callback_data": "cb:pay_decl_current" },
+                { "text": "⚙️ Налаштування", "callback_data": "cb:settings" }
+            ]
+        ]
+    });
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+async fn handle_esv_overpay_input(state: &AppState, user: &UserSettings, raw: &str) {
+    let cleaned = raw.replace([' ', '\u{00a0}'], "").replace(',', ".");
+    let Ok(val) = cleaned.parse::<f64>() else {
+        send_err(
+            state,
+            user.chat_id,
+            "Некоректна сума. Надішли число в гривнях (наприклад: 11414.04 або 0) або /cancel.",
+        )
+        .await;
+        return;
+    };
+    if !val.is_finite() || val < 0.0 {
+        send_err(state, user.chat_id, "Сума не може бути від'ємною.").await;
+        return;
+    }
+
+    let _ = state.db.set_esv_overpayment(user.user_id, round2(val));
+    let _ = state.db.set_pending_action(user.user_id, "");
+    let _ = state
+        .tg
+        .send_message(
+            user.chat_id,
+            &format!(
+                "✅ Переплату ЄСВ збережено: <b>{}</b>\nТепер вона автоматично враховується при перевірці ОК-5 і в <code>/pay</code>.",
+                format_uah(round2(val))
+            ),
+            Some("HTML"),
+            Some(main_keyboard()),
+        )
         .await;
 }

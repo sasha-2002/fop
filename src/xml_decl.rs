@@ -195,6 +195,8 @@ mod tests {
             tax_esv_iban: String::new(),
             tax_esv_edrpou: String::new(),
             tax_esv_name: String::new(),
+            esv_overpayment_uah: 0.0,
+            dps_last_sync: String::new(),
         }
     }
 

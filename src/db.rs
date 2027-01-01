@@ -42,6 +42,8 @@ pub struct UserSettings {
     pub tax_esv_iban: String,
     pub tax_esv_edrpou: String,
     pub tax_esv_name: String,
+    pub esv_overpayment_uah: f64,
+    pub dps_last_sync: String,
 }
 
 impl UserSettings {
@@ -212,7 +214,9 @@ impl Db {
                     tax_vz_name TEXT NOT NULL DEFAULT '',
                     tax_esv_iban TEXT NOT NULL DEFAULT '',
                     tax_esv_edrpou TEXT NOT NULL DEFAULT '',
-                    tax_esv_name TEXT NOT NULL DEFAULT ''
+                    tax_esv_name TEXT NOT NULL DEFAULT '',
+                    esv_overpayment_uah REAL NOT NULL DEFAULT 0.0,
+                    dps_last_sync TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS accounts (
@@ -277,11 +281,11 @@ impl Db {
                 CREATE INDEX IF NOT EXISTS idx_chat_history_user
                     ON chat_history (user_id, id);
 
-                PRAGMA user_version = 3;
+                PRAGMA user_version = 4;
                 COMMIT;
                 ",
             )
-            .context("Failed to migrate SQLite schema to v3")?;
+            .context("Failed to migrate SQLite schema to v4")?;
         } else if user_version == 2 {
             conn.execute_batch(
                 "
@@ -299,11 +303,24 @@ impl Db {
                 ALTER TABLE users ADD COLUMN tax_esv_iban TEXT NOT NULL DEFAULT '';
                 ALTER TABLE users ADD COLUMN tax_esv_edrpou TEXT NOT NULL DEFAULT '';
                 ALTER TABLE users ADD COLUMN tax_esv_name TEXT NOT NULL DEFAULT '';
-                PRAGMA user_version = 3;
+                ALTER TABLE users ADD COLUMN esv_overpayment_uah REAL NOT NULL DEFAULT 0.0;
+                ALTER TABLE users ADD COLUMN dps_last_sync TEXT NOT NULL DEFAULT '';
+                PRAGMA user_version = 4;
                 COMMIT;
                 ",
             )
-            .context("Failed to migrate SQLite schema from v2 to v3")?;
+            .context("Failed to migrate SQLite schema from v2 to v4")?;
+        } else if user_version == 3 {
+            conn.execute_batch(
+                "
+                BEGIN;
+                ALTER TABLE users ADD COLUMN esv_overpayment_uah REAL NOT NULL DEFAULT 0.0;
+                ALTER TABLE users ADD COLUMN dps_last_sync TEXT NOT NULL DEFAULT '';
+                PRAGMA user_version = 4;
+                COMMIT;
+                ",
+            )
+            .context("Failed to migrate SQLite schema from v3 to v4")?;
         }
 
         Ok(Self {
@@ -372,7 +389,8 @@ impl Db {
                     full_name, tin, sti_code, kved,
                     tax_ep_iban, tax_ep_edrpou, tax_ep_name,
                     tax_vz_iban, tax_vz_edrpou, tax_vz_name,
-                    tax_esv_iban, tax_esv_edrpou, tax_esv_name
+                    tax_esv_iban, tax_esv_edrpou, tax_esv_name,
+                    esv_overpayment_uah, dps_last_sync
              FROM users
              WHERE auto_sync_enabled = 1 AND monobank_token_enc != ''",
         )?;
@@ -392,7 +410,8 @@ impl Db {
                     full_name, tin, sti_code, kved,
                     tax_ep_iban, tax_ep_edrpou, tax_ep_name,
                     tax_vz_iban, tax_vz_edrpou, tax_vz_name,
-                    tax_esv_iban, tax_esv_edrpou, tax_esv_name
+                    tax_esv_iban, tax_esv_edrpou, tax_esv_name,
+                    esv_overpayment_uah, dps_last_sync
              FROM users
              WHERE reminders_enabled = 1",
         )?;
@@ -449,6 +468,26 @@ impl Db {
         conn.execute(
             "UPDATE users SET esv_exempt = ?1, updated_at = ?2 WHERE user_id = ?3",
             params![if exempt { 1 } else { 0 }, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_esv_overpayment(&self, user_id: i64, amount_uah: f64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET esv_overpayment_uah = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![amount_uah.max(0.0), now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_dps_last_sync(&self, user_id: i64, ts: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET dps_last_sync = ?1, updated_at = ?2 WHERE user_id = ?3",
+            params![ts, now, user_id],
         )?;
         Ok(())
     }
@@ -954,7 +993,8 @@ fn query_user(conn: &Connection, user_id: i64) -> Result<Option<UserSettings>> {
                 full_name, tin, sti_code, kved,
                 tax_ep_iban, tax_ep_edrpou, tax_ep_name,
                 tax_vz_iban, tax_vz_edrpou, tax_vz_name,
-                tax_esv_iban, tax_esv_edrpou, tax_esv_name
+                tax_esv_iban, tax_esv_edrpou, tax_esv_name,
+                esv_overpayment_uah, dps_last_sync
          FROM users
          WHERE user_id = ?1",
     )?;
@@ -993,6 +1033,8 @@ fn map_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserSettings> {
         tax_esv_iban: row.get(26)?,
         tax_esv_edrpou: row.get(27)?,
         tax_esv_name: row.get(28)?,
+        esv_overpayment_uah: row.get(29)?,
+        dps_last_sync: row.get(30)?,
     })
 }
 
@@ -1156,9 +1198,13 @@ mod tests {
             "ГУК",
         )
         .unwrap();
+        db.set_esv_overpayment(777, 11414.04).unwrap();
+        db.set_dps_last_sync(777, "2027-01-01 23:10").unwrap();
         let u2 = db.get_user(777).unwrap().unwrap();
         assert!(u2.has_taxpayer_profile());
         assert!(u2.has_tax_requisite("ep"));
+        assert_eq!(u2.esv_overpayment_uah, 11414.04);
+        assert_eq!(u2.dps_last_sync, "2027-01-01 23:10");
 
         let _ = std::fs::remove_file(&tmp_path);
     }
