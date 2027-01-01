@@ -167,6 +167,8 @@ pub fn parse_ok5_text(text: &str, target_year: Option<i32>) -> Result<Ok5Report>
 
     let year_str = year.to_string();
     let mut months_paid = [false; 12];
+    let mut fallback_paid = [false; 12];
+    let mut saw_horizontal_yes_no = false;
     let mut current_section_year: Option<i32> = None;
     let mut detected_employers: Vec<String> = Vec::new();
 
@@ -177,8 +179,12 @@ pub fn parse_ok5_text(text: &str, target_year: Option<i32>) -> Result<Ok5Report>
         }
         let line_lower = trimmed.to_lowercase();
 
-        // Track active year heading inside ОК-5 blocks (e.g. "Рік: 2026" or "За 2026 рік")
-        if line_lower.contains("рік") || line_lower.starts_with("202") || line_lower.starts_with("203") {
+        // Track active reporting-year heading inside ОК-5 blocks:
+        // e.g. "Звітний рік: 2026", "Рік: 2026", "За 2026 рік"
+        if line_lower.contains("звітний рік")
+            || line_lower.contains("рік:")
+            || (line_lower.contains("за ") && line_lower.contains("рік"))
+        {
             for tok in trimmed.split(|c: char| !c.is_ascii_digit()) {
                 if tok.len() == 4 {
                     if let Ok(y) = tok.parse::<i32>() {
@@ -194,23 +200,75 @@ pub fn parse_ok5_text(text: &str, target_year: Option<i32>) -> Result<Ok5Report>
         if line_lower.contains("страхувальник") {
             if let Some((_, rest)) = trimmed.split_once(':') {
                 let emp = rest.trim();
-                if !emp.is_empty() && emp.len() <= 80 && !detected_employers.contains(&emp.to_string()) {
+                if !emp.is_empty()
+                    && emp.len() <= 80
+                    && !detected_employers.contains(&emp.to_string())
+                {
                     detected_employers.push(emp.to_string());
                 }
             }
         }
 
-        let in_target_year = line.contains(&year_str) || current_section_year == Some(year);
+        let in_section = current_section_year == Some(year);
+        if in_section {
+            // Capture 8-digit employer EDRPOU at the start of a row in the horizontal ОК-5 table
+            if let Some(first_tok) = trimmed.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()) {
+                if first_tok.len() == 8 && trimmed.starts_with(first_tok) {
+                    let label = format!("ЄДРПОУ {}", first_tok);
+                    if !detected_employers.contains(&label) {
+                        detected_employers.push(label);
+                    }
+                }
+            }
+
+            // 1. Primary real ПФУ horizontal format: denominator row containing 12 Так/Ні tokens
+            let yes_no_tokens: Vec<&str> = line_lower
+                .split(|c: char| !c.is_alphabetic())
+                .filter(|t| *t == "так" || *t == "ні")
+                .collect();
+            if yes_no_tokens.len() == 12 {
+                saw_horizontal_yes_no = true;
+                for (idx, tok) in yes_no_tokens.iter().enumerate() {
+                    if *tok == "так" {
+                        months_paid[idx] = true;
+                    }
+                }
+                continue;
+            }
+
+            // 2. Horizontal fallback rows ("Для пенсії, грн." or "Страховий стаж") with 12 numeric values
+            if line_lower.starts_with("для пенсії") || line_lower.starts_with("страховий стаж") {
+                let nums: Vec<f64> = trimmed
+                    .split_whitespace()
+                    .filter_map(|t| {
+                        let cleaned = t.replace(',', ".");
+                        let num = cleaned.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+                        if num.is_empty() {
+                            None
+                        } else {
+                            num.parse::<f64>().ok()
+                        }
+                    })
+                    .collect();
+                if nums.len() == 12 {
+                    for (idx, &v) in nums.iter().enumerate() {
+                        if v > 0.0 {
+                            fallback_paid[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let in_target_year = line.contains(&year_str) || in_section;
         if !in_target_year {
             continue;
         }
 
-        // Match Ukrainian month names
+        // Match Ukrainian month names (vertical format fallback)
         for (idx, m_name) in MONTH_NAMES.iter().enumerate() {
-            if line_lower.contains(m_name) {
-                if line_indicates_paid(&line_lower, m_name, &year_str) {
-                    months_paid[idx] = true;
-                }
+            if line_lower.contains(m_name) && line_indicates_paid(&line_lower, m_name, &year_str) {
+                months_paid[idx] = true;
             }
         }
 
@@ -222,6 +280,10 @@ pub fn parse_ok5_text(text: &str, target_year: Option<i32>) -> Result<Ok5Report>
                 }
             }
         }
+    }
+
+    if !saw_horizontal_yes_no && months_paid.iter().all(|&p| !p) && fallback_paid.iter().any(|&p| p) {
+        months_paid = fallback_paid;
     }
 
     let paid_count = months_paid.iter().filter(|&&p| p).count();
@@ -429,6 +491,34 @@ mod tests {
         assert!(!report.months_paid[0]);
         assert!(!report.months_paid[1]);
         assert_eq!(report.missing_months.len(), 10);
+    }
+
+    #[test]
+    fn test_parse_ok5_real_pfu_horizontal_matrix() {
+        let sample = "\
+Пенсійний фонд України
+Індивідуальні відомості про застраховану особу (Форма ОК-5)
+Звітний рік: 2025
+44841810    8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00
+             31 Так   28 Так   31 Так   30 Так   31 Так   30 Так   31 Так   31 Так   30 Так   31 Так   30 Так   31 Так
+Усього за рік: 96000.00 грн.              Усього за рік для пенсії: 96000.00 грн.
+
+Звітний рік: 2026
+Страхувальник
+Код   Філія  1        2        3        4        5        6        7        8        9       10       11       12
+44841810    8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00     0.00     0.00     0.00     0.00
+             31|Так   28|Так   31|Так   30|Так   31|Так   30|Так   31|Так   31|Ні     0|Ні     0|Ні     0|Ні     0|Ні
+Усього, грн. 8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00     0.00     0.00     0.00     0.00
+Для пенсії, грн. 8000.00  8000.00  8000.00  8000.00  8000.00  8000.00  8000.00     0.00     0.00     0.00     0.00     0.00
+Страховий стаж    28       25       28       27       28       27       28        0        0        0        0        0
+Усього за рік: 64000.00 грн.              Усього за рік для пенсії: 56000.00 грн.
+";
+        let report = parse_ok5_text(sample, Some(2026)).unwrap();
+        assert_eq!(report.year, 2026);
+        assert_eq!(report.paid_count, 7);
+        assert_eq!(report.months_paid, [true, true, true, true, true, true, true, false, false, false, false, false]);
+        assert_eq!(report.missing_months, vec![8, 9, 10, 11, 12]);
+        assert_eq!(report.detected_employers, vec!["ЄДРПОУ 44841810".to_string()]);
     }
 
     #[test]
