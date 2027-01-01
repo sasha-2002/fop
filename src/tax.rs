@@ -502,6 +502,19 @@ mod tests {
             reminders_enabled: true,
             pending_action: String::new(),
             last_mono_sync: String::new(),
+            full_name: String::new(),
+            tin: String::new(),
+            sti_code: String::new(),
+            kved: "62.01".to_string(),
+            tax_ep_iban: String::new(),
+            tax_ep_edrpou: String::new(),
+            tax_ep_name: String::new(),
+            tax_vz_iban: String::new(),
+            tax_vz_edrpou: String::new(),
+            tax_vz_name: String::new(),
+            tax_esv_iban: String::new(),
+            tax_esv_edrpou: String::new(),
+            tax_esv_name: String::new(),
         }
     }
 

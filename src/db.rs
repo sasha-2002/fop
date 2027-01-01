@@ -29,11 +29,43 @@ pub struct UserSettings {
     pub reminders_enabled: bool,
     pub pending_action: String,
     pub last_mono_sync: String,
+    pub full_name: String,
+    pub tin: String,
+    pub sti_code: String,
+    pub kved: String,
+    pub tax_ep_iban: String,
+    pub tax_ep_edrpou: String,
+    pub tax_ep_name: String,
+    pub tax_vz_iban: String,
+    pub tax_vz_edrpou: String,
+    pub tax_vz_name: String,
+    pub tax_esv_iban: String,
+    pub tax_esv_edrpou: String,
+    pub tax_esv_name: String,
 }
 
 impl UserSettings {
     pub fn has_monobank(&self) -> bool {
         !self.monobank_token_enc.is_empty()
+    }
+
+    pub fn has_taxpayer_profile(&self) -> bool {
+        !self.full_name.trim().is_empty()
+            && self.tin.trim().len() == 10
+            && self.sti_code.trim().len() == 4
+    }
+
+    pub fn tax_requisite(&self, kind: &str) -> (&str, &str, &str) {
+        match kind {
+            "ep" => (&self.tax_ep_iban, &self.tax_ep_edrpou, &self.tax_ep_name),
+            "vz" => (&self.tax_vz_iban, &self.tax_vz_edrpou, &self.tax_vz_name),
+            _ => (&self.tax_esv_iban, &self.tax_esv_edrpou, &self.tax_esv_name),
+        }
+    }
+
+    pub fn has_tax_requisite(&self, kind: &str) -> bool {
+        let (iban, edrpou, name) = self.tax_requisite(kind);
+        !iban.trim().is_empty() && !edrpou.trim().is_empty() && !name.trim().is_empty()
     }
 
     pub fn profile_label(&self) -> String {
@@ -167,7 +199,20 @@ impl Db {
                     ai_requests_date TEXT NOT NULL DEFAULT '',
                     ai_requests_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    full_name TEXT NOT NULL DEFAULT '',
+                    tin TEXT NOT NULL DEFAULT '',
+                    sti_code TEXT NOT NULL DEFAULT '',
+                    kved TEXT NOT NULL DEFAULT '62.01',
+                    tax_ep_iban TEXT NOT NULL DEFAULT '',
+                    tax_ep_edrpou TEXT NOT NULL DEFAULT '',
+                    tax_ep_name TEXT NOT NULL DEFAULT '',
+                    tax_vz_iban TEXT NOT NULL DEFAULT '',
+                    tax_vz_edrpou TEXT NOT NULL DEFAULT '',
+                    tax_vz_name TEXT NOT NULL DEFAULT '',
+                    tax_esv_iban TEXT NOT NULL DEFAULT '',
+                    tax_esv_edrpou TEXT NOT NULL DEFAULT '',
+                    tax_esv_name TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS accounts (
@@ -232,11 +277,33 @@ impl Db {
                 CREATE INDEX IF NOT EXISTS idx_chat_history_user
                     ON chat_history (user_id, id);
 
-                PRAGMA user_version = 2;
+                PRAGMA user_version = 3;
                 COMMIT;
                 ",
             )
-            .context("Failed to migrate SQLite schema to v2")?;
+            .context("Failed to migrate SQLite schema to v3")?;
+        } else if user_version == 2 {
+            conn.execute_batch(
+                "
+                BEGIN;
+                ALTER TABLE users ADD COLUMN full_name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tin TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN sti_code TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN kved TEXT NOT NULL DEFAULT '62.01';
+                ALTER TABLE users ADD COLUMN tax_ep_iban TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_ep_edrpou TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_ep_name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_vz_iban TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_vz_edrpou TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_vz_name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_esv_iban TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_esv_edrpou TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN tax_esv_name TEXT NOT NULL DEFAULT '';
+                PRAGMA user_version = 3;
+                COMMIT;
+                ",
+            )
+            .context("Failed to migrate SQLite schema from v2 to v3")?;
         }
 
         Ok(Self {
@@ -301,7 +368,11 @@ impl Db {
             "SELECT user_id, chat_id, username, first_name,
                     fop_group, vat_payer, ep_percent, vz_percent, annual_limit_uah,
                     esv_exempt, esv_monthly_uah, monobank_token_enc,
-                    auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync
+                    auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync,
+                    full_name, tin, sti_code, kved,
+                    tax_ep_iban, tax_ep_edrpou, tax_ep_name,
+                    tax_vz_iban, tax_vz_edrpou, tax_vz_name,
+                    tax_esv_iban, tax_esv_edrpou, tax_esv_name
              FROM users
              WHERE auto_sync_enabled = 1 AND monobank_token_enc != ''",
         )?;
@@ -317,7 +388,11 @@ impl Db {
             "SELECT user_id, chat_id, username, first_name,
                     fop_group, vat_payer, ep_percent, vz_percent, annual_limit_uah,
                     esv_exempt, esv_monthly_uah, monobank_token_enc,
-                    auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync
+                    auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync,
+                    full_name, tin, sti_code, kved,
+                    tax_ep_iban, tax_ep_edrpou, tax_ep_name,
+                    tax_vz_iban, tax_vz_edrpou, tax_vz_name,
+                    tax_esv_iban, tax_esv_edrpou, tax_esv_name
              FROM users
              WHERE reminders_enabled = 1",
         )?;
@@ -385,6 +460,43 @@ impl Db {
             "UPDATE users SET annual_limit_uah = ?1, updated_at = ?2 WHERE user_id = ?3",
             params![limit_uah, now, user_id],
         )?;
+        Ok(())
+    }
+
+    pub fn set_taxpayer_profile(
+        &self,
+        user_id: i64,
+        full_name: &str,
+        tin: &str,
+        sti_code: &str,
+        kved: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE users SET full_name = ?1, tin = ?2, sti_code = ?3, kved = ?4, updated_at = ?5 WHERE user_id = ?6",
+            params![full_name, tin, sti_code, kved, now, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_tax_requisite(
+        &self,
+        user_id: i64,
+        kind: &str,
+        iban: &str,
+        edrpou: &str,
+        name: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let sql = match kind {
+            "ep" => "UPDATE users SET tax_ep_iban = ?1, tax_ep_edrpou = ?2, tax_ep_name = ?3, updated_at = ?4 WHERE user_id = ?5",
+            "vz" => "UPDATE users SET tax_vz_iban = ?1, tax_vz_edrpou = ?2, tax_vz_name = ?3, updated_at = ?4 WHERE user_id = ?5",
+            "esv" => "UPDATE users SET tax_esv_iban = ?1, tax_esv_edrpou = ?2, tax_esv_name = ?3, updated_at = ?4 WHERE user_id = ?5",
+            _ => anyhow::bail!("Unknown tax requisite kind: {}", kind),
+        };
+        conn.execute(sql, params![iban, edrpou, name, now, user_id])?;
         Ok(())
     }
 
@@ -838,7 +950,11 @@ fn query_user(conn: &Connection, user_id: i64) -> Result<Option<UserSettings>> {
         "SELECT user_id, chat_id, username, first_name,
                 fop_group, vat_payer, ep_percent, vz_percent, annual_limit_uah,
                 esv_exempt, esv_monthly_uah, monobank_token_enc,
-                auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync
+                auto_sync_enabled, reminders_enabled, pending_action, last_mono_sync,
+                full_name, tin, sti_code, kved,
+                tax_ep_iban, tax_ep_edrpou, tax_ep_name,
+                tax_vz_iban, tax_vz_edrpou, tax_vz_name,
+                tax_esv_iban, tax_esv_edrpou, tax_esv_name
          FROM users
          WHERE user_id = ?1",
     )?;
@@ -864,6 +980,19 @@ fn map_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserSettings> {
         reminders_enabled: row.get::<_, i64>(13)? != 0,
         pending_action: row.get(14)?,
         last_mono_sync: row.get(15)?,
+        full_name: row.get(16)?,
+        tin: row.get(17)?,
+        sti_code: row.get(18)?,
+        kved: row.get(19)?,
+        tax_ep_iban: row.get(20)?,
+        tax_ep_edrpou: row.get(21)?,
+        tax_ep_name: row.get(22)?,
+        tax_vz_iban: row.get(23)?,
+        tax_vz_edrpou: row.get(24)?,
+        tax_vz_name: row.get(25)?,
+        tax_esv_iban: row.get(26)?,
+        tax_esv_edrpou: row.get(27)?,
+        tax_esv_name: row.get(28)?,
     })
 }
 
@@ -938,6 +1067,100 @@ mod tests {
         let b_txs = db.list_transactions_by_year(u2.user_id, 2026).unwrap();
         assert_eq!(b_txs.len(), 1);
         assert!(b_txs[0].included_in_income);
+    }
+
+    #[test]
+    fn test_v2_to_v3_migration_preserves_data() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "fop_bot_mig_test_{}.db",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let path_str = tmp_path.to_str().unwrap();
+
+        // Create a v2 schema database with 1 user and 1 transaction
+        {
+            let conn = Connection::open(path_str).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE users (
+                    user_id INTEGER PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    first_name TEXT NOT NULL DEFAULT '',
+                    fop_group INTEGER NOT NULL DEFAULT 3,
+                    vat_payer INTEGER NOT NULL DEFAULT 0,
+                    ep_percent REAL NOT NULL DEFAULT 5.0,
+                    vz_percent REAL NOT NULL DEFAULT 1.0,
+                    annual_limit_uah REAL NOT NULL DEFAULT 10091049.0,
+                    esv_exempt INTEGER NOT NULL DEFAULT 0,
+                    esv_monthly_uah REAL NOT NULL DEFAULT 1902.34,
+                    monobank_token_enc TEXT NOT NULL DEFAULT '',
+                    auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
+                    reminders_enabled INTEGER NOT NULL DEFAULT 1,
+                    pending_action TEXT NOT NULL DEFAULT '',
+                    last_mono_sync TEXT NOT NULL DEFAULT '',
+                    ai_requests_date TEXT NOT NULL DEFAULT '',
+                    ai_requests_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE transactions (
+                    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    ext_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    tx_time INTEGER NOT NULL,
+                    kyiv_date TEXT NOT NULL,
+                    year INTEGER NOT NULL,
+                    quarter INTEGER NOT NULL,
+                    currency_code INTEGER NOT NULL,
+                    amount_minor INTEGER NOT NULL,
+                    swift_fee_minor INTEGER NOT NULL DEFAULT 0,
+                    nbu_rate REAL NOT NULL,
+                    uah_income REAL NOT NULL,
+                    description TEXT NOT NULL,
+                    counter_name TEXT NOT NULL,
+                    included_in_income INTEGER NOT NULL DEFAULT 1,
+                    exclude_reason TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (user_id, ext_id)
+                );
+                INSERT INTO users (user_id, chat_id, username, first_name, esv_exempt, created_at, updated_at)
+                VALUES (777, 777, 'oleks', 'Oleks', 1, '2026-01-01', '2026-01-01');
+                INSERT INTO transactions (user_id, ext_id, account_id, tx_time, kyiv_date, year, quarter,
+                    currency_code, amount_minor, nbu_rate, uah_income, description, counter_name, source, created_at)
+                VALUES (777, 'mono:1', 'acc', 1000, '2026-12-15', 2026, 4,
+                    840, 400000, 45.3354, 181341.6, 'Wire', 'Client', 'monobank', '2026-12-15');
+                PRAGMA user_version = 2;
+                ",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(path_str).unwrap();
+        let u = db.get_user(777).unwrap().unwrap();
+        assert!(u.esv_exempt);
+        assert_eq!(u.kved, "62.01");
+        let txs = db.list_transactions_by_year(777, 2026).unwrap();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].uah_income, 181341.6);
+
+        db.set_taxpayer_profile(777, "Іваненко Олександр", "1234567890", "2650", "62.01")
+            .unwrap();
+        db.set_tax_requisite(
+            777,
+            "ep",
+            "UA283000010000000026001234567",
+            "37993783",
+            "ГУК",
+        )
+        .unwrap();
+        let u2 = db.get_user(777).unwrap().unwrap();
+        assert!(u2.has_taxpayer_profile());
+        assert!(u2.has_tax_requisite("ep"));
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     #[test]

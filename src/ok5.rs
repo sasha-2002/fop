@@ -1,0 +1,395 @@
+use anyhow::{anyhow, Context, Result};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use crate::tax::{format_uah, round2};
+
+const MONTH_NAMES: [&str; 12] = [
+    "січень",
+    "лютий",
+    "березень",
+    "квітень",
+    "травень",
+    "червень",
+    "липень",
+    "серпень",
+    "вересень",
+    "жовтень",
+    "листопад",
+    "грудень",
+];
+
+const MONTH_DISPLAY: [&str; 12] = [
+    "Січень",
+    "Лютий",
+    "Березень",
+    "Квітень",
+    "Травень",
+    "Червень",
+    "Липень",
+    "Серпень",
+    "Вересень",
+    "Жовтень",
+    "Листопад",
+    "Грудень",
+];
+
+#[derive(Clone, Debug)]
+pub struct Ok5Report {
+    pub year: i32,
+    pub months_paid: [bool; 12],
+    pub paid_count: usize,
+    pub missing_months: Vec<u32>,
+    pub detected_employers: Vec<String>,
+}
+
+/// Extracts UTF-8 text from PDF bytes using `pdftotext -layout - -`.
+pub async fn extract_pdf_text(pdf_bytes: &[u8]) -> Result<String> {
+    if pdf_bytes.is_empty() {
+        return Err(anyhow!("PDF файл порожній."));
+    }
+
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Не вдалося запустити pdftotext (перевір встановлення poppler-utils).")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(pdf_bytes)
+            .await
+            .context("Не вдалося передати PDF у pdftotext")?;
+        drop(stdin);
+    }
+
+    let output = child
+        .wait_with_output()
+        .await
+        .context("Помилка очікування pdftotext")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "Не вдалося прочитати PDF (можливо, файл пошкоджений або запаролений): {}",
+            stderr.trim()
+        ));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if text.trim().is_empty() {
+        return Err(anyhow!(
+            "У PDF немає текстового шару (схоже на скан або зображення). Завантаж оригінальний PDF ОК-5 з Дії або portal.pfu.gov.ua."
+        ));
+    }
+    Ok(text)
+}
+
+pub fn parse_ok5_text(text: &str, target_year: Option<i32>) -> Result<Ok5Report> {
+    let lower = text.to_lowercase();
+    let looks_like_ok5 = lower.contains("ок-5")
+        || lower.contains("ok-5")
+        || lower.contains("застраховану особу")
+        || lower.contains("пенсійний фонд")
+        || lower.contains("страховий стаж");
+
+    if !looks_like_ok5 {
+        return Err(anyhow!(
+            "Цей PDF не схожий на довідку ОК-5 від Пенсійного фонду України."
+        ));
+    }
+
+    let mut found_years: Vec<i32> = Vec::new();
+    for token in text.split(|c: char| !c.is_ascii_digit()) {
+        if token.len() == 4 {
+            if let Ok(y) = token.parse::<i32>() {
+                if (2020..=2035).contains(&y) && !found_years.contains(&y) {
+                    found_years.push(y);
+                }
+            }
+        }
+    }
+    found_years.sort();
+
+    let year = match target_year {
+        Some(ty) if found_years.contains(&ty) => ty,
+        _ => *found_years
+            .last()
+            .ok_or_else(|| anyhow!("Не вдалося знайти рік у довідці ОК-5."))?,
+    };
+
+    let year_str = year.to_string();
+    let mut months_paid = [false; 12];
+    let mut current_section_year: Option<i32> = None;
+    let mut detected_employers: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_lower = trimmed.to_lowercase();
+
+        // Track active year heading inside ОК-5 blocks (e.g. "Рік: 2026" or "За 2026 рік")
+        if line_lower.contains("рік") || line_lower.starts_with("202") || line_lower.starts_with("203") {
+            for tok in trimmed.split(|c: char| !c.is_ascii_digit()) {
+                if tok.len() == 4 {
+                    if let Ok(y) = tok.parse::<i32>() {
+                        if (2020..=2035).contains(&y) {
+                            current_section_year = Some(y);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Capture employer lines when present (e.g. "Страхувальник: ТОВ ...")
+        if line_lower.contains("страхувальник") {
+            if let Some((_, rest)) = trimmed.split_once(':') {
+                let emp = rest.trim();
+                if !emp.is_empty() && emp.len() <= 80 && !detected_employers.contains(&emp.to_string()) {
+                    detected_employers.push(emp.to_string());
+                }
+            }
+        }
+
+        let in_target_year = line.contains(&year_str) || current_section_year == Some(year);
+        if !in_target_year {
+            continue;
+        }
+
+        // Match Ukrainian month names
+        for (idx, m_name) in MONTH_NAMES.iter().enumerate() {
+            if line_lower.contains(m_name) {
+                if line_indicates_paid(&line_lower, m_name, &year_str) {
+                    months_paid[idx] = true;
+                }
+            }
+        }
+
+        // Match numeric month format like "01   2026 ..." or "2026 01 ..." or "01.2026"
+        if line.contains(&year_str) {
+            if let Some(m_idx) = detect_numeric_month(trimmed, &year_str) {
+                if line_indicates_paid(&line_lower, "", &year_str) {
+                    months_paid[m_idx] = true;
+                }
+            }
+        }
+    }
+
+    let paid_count = months_paid.iter().filter(|&&p| p).count();
+    let missing_months: Vec<u32> = months_paid
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| if !p { Some((i + 1) as u32) } else { None })
+        .collect();
+
+    Ok(Ok5Report {
+        year,
+        months_paid,
+        paid_count,
+        missing_months,
+        detected_employers,
+    })
+}
+
+fn detect_numeric_month(line: &str, year_str: &str) -> Option<usize> {
+    // Pattern MM.YYYY or YYYY-MM
+    for tok in line.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '/');
+        if let Some((a, b)) = clean
+            .split_once('.')
+            .or_else(|| clean.split_once('-'))
+            .or_else(|| clean.split_once('/'))
+        {
+            if b == year_str && a.len() <= 2 {
+                if let Ok(m) = a.parse::<usize>() {
+                    if (1..=12).contains(&m) {
+                        return Some(m - 1);
+                    }
+                }
+            }
+            if a == year_str && b.len() <= 2 {
+                if let Ok(m) = b.parse::<usize>() {
+                    if (1..=12).contains(&m) {
+                        return Some(m - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern starting with month number "01 ..." on a line containing `year_str`
+    let first = line.split_whitespace().next()?;
+    if first.len() <= 2 && first.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(m) = first.parse::<usize>() {
+            if (1..=12).contains(&m) {
+                return Some(m - 1);
+            }
+        }
+    }
+
+    None
+}
+
+fn line_indicates_paid(line_lower: &str, month_name: &str, year_str: &str) -> bool {
+    let stripped = if month_name.is_empty() {
+        line_lower.to_string()
+    } else {
+        line_lower.replace(month_name, " ")
+    };
+
+    // Explicit yes/no markers in Ukrainian ОК-5 tables
+    let has_yes = stripped
+        .split(|c: char| !c.is_alphabetic() && c != '+')
+        .any(|t| t == "так" || t == "+");
+    if has_yes {
+        return true;
+    }
+    let has_no = stripped
+        .split(|c: char| !c.is_alphabetic())
+        .any(|t| t == "ні");
+
+    // Check for any positive monetary / day number other than the year and standalone month number
+    let mut has_positive_amount = false;
+    for tok in stripped.split_whitespace() {
+        let cleaned = tok.replace(',', ".");
+        let num_str = cleaned.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        if num_str.is_empty() || num_str == year_str {
+            continue;
+        }
+        if let Ok(val) = num_str.parse::<f64>() {
+            if num_str.contains('.') && val > 0.0 {
+                has_positive_amount = true;
+            } else if !num_str.contains('.') && val >= 1.0 && val <= 31.0 {
+                // Only treat as day count if line doesn't explicitly say "ні"
+                if !has_no && stripped.contains('.') {
+                    has_positive_amount = true;
+                }
+            } else if val > 31.0 && num_str.len() != 4 {
+                has_positive_amount = true;
+            }
+        }
+    }
+
+    if has_no {
+        return false;
+    }
+    has_positive_amount
+}
+
+pub fn format_ok5_report(report: &Ok5Report, esv_monthly_uah: f64) -> String {
+    let mut out = format!(
+        "<b>🛡 Перевірка довідки ОК-5 за {} рік</b>\n\n",
+        report.year
+    );
+
+    for (i, &paid) in report.months_paid.iter().enumerate() {
+        let icon = if paid { "✅" } else { "❌" };
+        out.push_str(&format!("{} {:<9}", icon, MONTH_DISPLAY[i]));
+        if i % 2 == 1 {
+            out.push('\n');
+        } else {
+            out.push_str("  ");
+        }
+    }
+
+    out.push_str(&format!(
+        "\n<b>Сплачено місяців:</b> {}/12\n",
+        report.paid_count
+    ));
+
+    if !report.detected_employers.is_empty() {
+        out.push_str(&format!(
+            "<b>Страхувальники:</b> {}\n",
+            crate::telegram::escape_html(&report.detected_employers.join(", "))
+        ));
+    }
+
+    if report.missing_months.is_empty() {
+        out.push_str(
+            "\n<b>Висновок:</b> Усі 12 місяців закрито! Якщо ти на спрощеній системі і за кожен місяць сплачено не менше мінімального ЄСВ — <b>Додаток 1 (ЄСВ) до річної декларації НЕ подавай</b>.",
+        );
+    } else {
+        let missing_names: Vec<&str> = report
+            .missing_months
+            .iter()
+            .filter_map(|&m| MONTH_DISPLAY.get((m - 1) as usize).copied())
+            .collect();
+        let est_due = round2(report.missing_months.len() as f64 * esv_monthly_uah);
+        out.push_str(&format!(
+            "\n<b>Увага! Немає оплати за {} міс.:</b> {}\n\
+            Орієнтовно потрібно доплатити ЄСВ за себе: <b>{}</b> та подати Додаток 1 із цими місяцями.",
+            report.missing_months.len(),
+            missing_names.join(", "),
+            format_uah(est_due)
+        ));
+    }
+
+    out.push_str(
+        "\n\n<i>Примітка: автоматичний розбір носить інформаційний характер — переконайся, що сума внеску за кожен місяць не менша за мінімальний ЄСВ.</i>",
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ok5_all_12_months_paid() {
+        let sample = "\
+Пенсійний фонд України
+Індивідуальні відомості про застраховану особу (Форма ОК-5)
+Страхувальник: ТОВ РОЗРОБКА
+Рік: 2026
+Січень      2026   8647.00   1902.34   31   Так
+Лютий       2026   8647.00   1902.34   28   Так
+Березень    2026   8647.00   1902.34   31   Так
+Квітень     2026   8647.00   1902.34   30   Так
+Травень     2026   8647.00   1902.34   31   Так
+Червень     2026   8647.00   1902.34   30   Так
+Липень      2026   8647.00   1902.34   31   Так
+Серпень     2026   8647.00   1902.34   31   Так
+Вересень    2026   8647.00   1902.34   30   Так
+Жовтень     2026   8647.00   1902.34   31   Так
+Листопад    2026   8647.00   1902.34   30   Так
+Грудень     2026   8647.00   1902.34   31   Так
+";
+        let report = parse_ok5_text(sample, Some(2026)).unwrap();
+        assert_eq!(report.year, 2026);
+        assert_eq!(report.paid_count, 12);
+        assert!(report.missing_months.is_empty());
+        assert_eq!(report.detected_employers, vec!["ТОВ РОЗРОБКА".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_ok5_missing_months() {
+        let sample = "\
+Пенсійний фонд України
+Форма ОК-5
+За 2026 рік
+Січень   2026   0.00   0.00   0   Ні
+Лютий    2026   0.00   0.00   0   Ні
+Березень 2026   8647.00  1902.34  31  Так
+Квітень  2026   8647.00  1902.34  30  Так
+";
+        let report = parse_ok5_text(sample, Some(2026)).unwrap();
+        assert_eq!(report.year, 2026);
+        assert_eq!(report.paid_count, 2);
+        assert!(report.months_paid[2]);
+        assert!(report.months_paid[3]);
+        assert!(!report.months_paid[0]);
+        assert!(!report.months_paid[1]);
+        assert_eq!(report.missing_months.len(), 10);
+    }
+
+    #[test]
+    fn test_parse_ok5_rejects_unrelated_pdf() {
+        let sample = "Інвойс №42 за послуги розробки програмного забезпечення. Сума: $3000.";
+        assert!(parse_ok5_text(sample, None).is_err());
+    }
+}

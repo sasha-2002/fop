@@ -13,14 +13,17 @@ use crate::db::{
 use crate::gemini::GeminiClient;
 use crate::monobank::{MonobankService, SyncMode};
 use crate::nbu::{currency_label, parse_currency_code, NbuClient};
+use crate::nbu_qr::{build_nbu_qr_url, is_valid_edrpou, is_valid_ua_iban, normalize_iban, render_qr_png};
+use crate::ok5::{extract_pdf_text, format_ok5_report, parse_ok5_text};
 use crate::tax::{
     active_reporting_quarter, compute_quarter_summary, date_to_quarter, export_csv,
     format_context_for_ai, format_minor, format_uah, kyiv_now, prev_quarter_start, round2,
     upcoming_deadlines,
 };
 use crate::telegram::{
-    escape_html, main_keyboard, BotCommand, CallbackQuery, Message, TelegramClient,
+    escape_html, main_keyboard, BotCommand, CallbackQuery, Document, Message, TelegramClient,
 };
+use crate::xml_decl::generate_f0103309_xml;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +44,8 @@ pub fn bot_commands() -> Vec<BotCommand> {
         BotCommand { command: "sync".into(), description: "Синхронізація Monobank (швидка / повна)".into() },
         BotCommand { command: "sync_year".into(), description: "Завантажити весь рік із Monobank".into() },
         BotCommand { command: "declaration".into(), description: "Цифри для декларації в Дії / ЕКПП".into() },
+        BotCommand { command: "pay".into(), description: "НБУ QR-коди для оплати податків".into() },
+        BotCommand { command: "xml".into(), description: "XML-декларація F0103309 для ЕКПП".into() },
         BotCommand { command: "quarter".into(), description: "Деталі за квартал: /quarter [рік] [1-4]".into() },
         BotCommand { command: "txs".into(), description: "Операції: /txs [квартал]".into() },
         BotCommand { command: "toggle".into(), description: "Включити/виключити операцію: /toggle <ID>".into() },
@@ -74,11 +79,6 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         return;
     }
 
-    let raw_text = msg.text.unwrap_or_default().trim().to_string();
-    if raw_text.is_empty() {
-        return;
-    }
-
     let (user, _is_new) = match state
         .db
         .get_or_create_user(user_id, chat_id, username, first_name)
@@ -90,6 +90,29 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             return;
         }
     };
+
+    // Handle uploaded PDF documents (e.g. ОК-5 certificate from Diia/PFU)
+    if let Some(doc) = msg.document.clone() {
+        let is_pdf = doc
+            .mime_type
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("application/pdf"))
+            .unwrap_or(false)
+            || doc
+                .file_name
+                .as_deref()
+                .map(|n| n.to_lowercase().ends_with(".pdf"))
+                .unwrap_or(false);
+        if is_pdf {
+            handle_ok5_pdf(&state, &user, &doc).await;
+            return;
+        }
+    }
+
+    let raw_text = msg.text.unwrap_or_default().trim().to_string();
+    if raw_text.is_empty() {
+        return;
+    }
 
     // Handle pending stateful inputs first (e.g. Monobank token or custom limit)
     if user.pending_action == "awaiting_mono_token" {
@@ -131,6 +154,33 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         return;
     }
 
+    if user.pending_action == "awaiting_taxpayer_profile" {
+        if raw_text.eq_ignore_ascii_case("/cancel") {
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(chat_id, "Заповнення профілю скасовано.", None, Some(main_keyboard()))
+                .await;
+            return;
+        }
+        handle_taxpayer_profile_input(&state, &user, &raw_text).await;
+        return;
+    }
+
+    if let Some(kind) = user.pending_action.strip_prefix("awaiting_req_") {
+        let kind_owned = kind.to_string();
+        if raw_text.eq_ignore_ascii_case("/cancel") {
+            let _ = state.db.set_pending_action(user_id, "");
+            let _ = state
+                .tg
+                .send_message(chat_id, "Введення реквізитів скасовано.", None, Some(main_keyboard()))
+                .await;
+            return;
+        }
+        handle_tax_requisite_input(&state, &user, &kind_owned, &raw_text).await;
+        return;
+    }
+
     // Map keyboard buttons to commands
     let text = match raw_text.as_str() {
         "📊 Статус" => "/status".to_string(),
@@ -155,6 +205,8 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             "/status" => cmd_status(&state, &user).await,
             "/quarter" => cmd_quarter(&state, &user, &args).await,
             "/declaration" => cmd_declaration(&state, &user, &args).await,
+            "/pay" => cmd_pay(&state, &user, &args).await,
+            "/xml" => cmd_xml(&state, &user, &args).await,
             "/sync" => cmd_sync(state.clone(), user, &args).await,
             "/sync_year" => cmd_sync_year(state.clone(), user, &args).await,
             "/txs" => cmd_txs(&state, &user, &args).await,
@@ -279,6 +331,64 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
             if let Ok(Some(fresh)) = state.db.get_user(user_id) {
                 send_settings_message(&state, &fresh, Some(message_id)).await;
             }
+        }
+        "cb:req_menu" => {
+            send_requisites_menu(&state, &user, Some(message_id)).await;
+        }
+        "cb:set_req:ep" | "cb:set_req:vz" | "cb:set_req:esv" => {
+            let kind = &data["cb:set_req:".len()..];
+            let label = tax_kind_label(kind);
+            let _ = state.db.set_pending_action(user_id, &format!("awaiting_req_{}", kind));
+            let text = format!(
+                "<b>💳 Реквізити для {}</b>\n\n\
+                Надішли 3 рядки (по одному значенню на рядок):\n\
+                <code>IBAN (29 символів, UA...)</code>\n\
+                <code>ЄДРПОУ (8 цифр)</code>\n\
+                <code>Назва отримувача (ГУК / ДПС)</code>\n\n\
+                <i>Актуальні бюджетні рахунки бери в cabinet.tax.gov.ua → Стан розрахунків з бюджетом.</i>",
+                label
+            );
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:req_menu" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, &text, Some("HTML"), Some(markup))
+                .await;
+        }
+        "cb:profile_menu" => {
+            send_profile_menu(&state, &user, Some(message_id)).await;
+        }
+        "cb:profile_prompt" => {
+            let _ = state.db.set_pending_action(user_id, "awaiting_taxpayer_profile");
+            let text = "<b>🪪 Профіль платника для XML (F0103309)</b>\n\n\
+                Надішли 3–4 рядки:\n\
+                <code>ПІБ (повністю, українською)</code>\n\
+                <code>ІПН / РНОКПП (10 цифр)</code>\n\
+                <code>Код ДПІ (4 цифри, наприклад 2650)</code>\n\
+                <code>Основний КВЕД (необов'язково, за замовч. 62.01)</code>\n\n\
+                <i>Код ДПІ можна подивитись у шапці Електронного кабінету (C_REG + C_RAJ).</i>";
+            let markup = json!({
+                "inline_keyboard": [
+                    [{ "text": "❌ Скасувати", "callback_data": "cb:profile_menu" }]
+                ]
+            });
+            let _ = state
+                .tg
+                .edit_message_text(chat_id, message_id, &text, Some("HTML"), Some(markup))
+                .await;
+        }
+        other if other.starts_with("cb:pay_decl:") => {
+            let rest = &other["cb:pay_decl:".len()..];
+            let parts: Vec<&str> = rest.split(':').collect();
+            cmd_pay(&state, &user, &parts).await;
+        }
+        other if other.starts_with("cb:xml_decl:") => {
+            let rest = &other["cb:xml_decl:".len()..];
+            let parts: Vec<&str> = rest.split(':').collect();
+            cmd_xml(&state, &user, &parts).await;
         }
         "cb:mono_menu" => {
             send_mono_menu(&state, &user, message_id).await;
@@ -437,6 +547,8 @@ async fn cmd_help(state: &AppState, chat_id: i64) {
         /status — поточний період, податки й ліміт\n\
         /quarter [рік] [1-4] — звіт за квартал\n\
         /declaration [рік] [1-4] — цифри для Дії / ЕКПП\n\
+        /pay [рік] [1-4] — НБУ QR-коди для оплати ЄП, ВЗ (і ЄСВ)\n\
+        /xml [рік] [1-4] — XML-декларація F0103309 для імпорту в ЕКПП\n\
         /sync [fast|full] — синхронізація Monobank (швидка або повна)\n\
         /sync_year [рік] — завантаження всього року з Monobank\n\
         /txs [квартал] — список операцій із #ID\n\
@@ -446,6 +558,7 @@ async fn cmd_help(state: &AppState, chat_id: i64) {
         /deadlines — графік подачі, сплати та ЄСВ / ОК-5\n\
         /export [рік] — завантажити CSV книгу доходів\n\
         /clear — скинути контекст AI-чату\n\n\
+        🛡 <b>Перевірка ЄСВ (ОК-5):</b> просто перешли мені PDF-довідку <b>ОК-5</b> з Дії або portal.pfu.gov.ua — я автоматично перевірю всі 12 місяців.\n\
         💬 Будь-яке звичайне повідомлення — запитання до <b>AI-бухгалтера (Gemini)</b>.";
 
     let _ = state
@@ -477,18 +590,25 @@ async fn send_settings_message(
         "плачу сам (~5 707.02 грн/кв)"
     };
 
+    let req_ready = user.has_tax_requisite("ep") && user.has_tax_requisite("vz");
+    let xml_ready = user.has_taxpayer_profile();
+
     let text = format!(
         "<b>⚙️ Налаштування твого ФОП</b>\n\n\
         • <b>Профіль:</b> {}\n\
         • <b>ЄСВ:</b> {}\n\
         • <b>Річний ліміт:</b> {}\n\
         • <b>Monobank:</b> {}\n\
+        • <b>Реквізити для QR-оплати:</b> {}\n\
+        • <b>Профіль для XML:</b> {}\n\
         • <b>Авто-синхронізація:</b> {}\n\
         • <b>Нагадування:</b> {}",
         escape_html(&user.profile_label()),
         esv_line,
         format_uah(user.annual_limit_uah),
         escape_html(&mono_line),
+        if req_ready { "✅ заповнено" } else { "⚠️ не задано" },
+        if xml_ready { "✅ заповнено" } else { "⚠️ не задано" },
         if user.auto_sync_enabled { "✅ увімкнено" } else { "❌ вимкнено" },
         if user.reminders_enabled { "✅ увімкнено" } else { "❌ вимкнено" },
     );
@@ -496,6 +616,10 @@ async fn send_settings_message(
     let markup = json!({
         "inline_keyboard": [
             [{ "text": "🏦 Monobank (підключити / статус)", "callback_data": "cb:mono_menu" }],
+            [
+                { "text": "💳 Реквізити податків (IBAN)", "callback_data": "cb:req_menu" },
+                { "text": "🪪 Профіль для XML", "callback_data": "cb:profile_menu" }
+            ],
             [{ "text": "🏷️ Група та ставка ФОП", "callback_data": "cb:group_menu" }],
             [{ "text": "🛡 ЄСВ (сам / пільга)", "callback_data": "cb:esv_menu" }],
             [{ "text": "📏 Змінити річний ліміт", "callback_data": "cb:limit_prompt" }],
@@ -1068,7 +1192,432 @@ async fn cmd_declaration(state: &AppState, user: &UserSettings, args: &[&str]) {
         esv_block
     );
 
-    let _ = state.tg.send_message(user.chat_id, &text, Some("HTML"), None).await;
+    let markup = json!({
+        "inline_keyboard": [
+            [
+                { "text": "💳 Оплатити (НБУ QR)", "callback_data": format!("cb:pay_decl:{}:{}", year, q) },
+                { "text": "📄 XML (F0103309)", "callback_data": format!("cb:xml_decl:{}:{}", year, q) }
+            ]
+        ]
+    });
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+fn tax_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "ep" => "ЄП (єдиного податку)",
+        "vz" => "ВЗ (військового збору)",
+        _ => "ЄСВ",
+    }
+}
+
+async fn send_requisites_menu(state: &AppState, user: &UserSettings, edit_message_id: Option<i64>) {
+    let ep_s = if user.has_tax_requisite("ep") { "✅ задано" } else { "❌ не задано" };
+    let vz_s = if user.has_tax_requisite("vz") { "✅ задано" } else { "❌ не задано" };
+    let esv_s = if user.has_tax_requisite("esv") { "✅ задано" } else { "❌ не задано" };
+
+    let text = format!(
+        "<b>💳 Реквізити податків (для НБУ QR-оплати)</b>\n\n\
+        • <b>ЄП:</b> {}\n\
+        • <b>ВЗ:</b> {}\n\
+        • <b>ЄСВ:</b> {}\n\n\
+        <i>Реквізити своєї податкової бери в cabinet.tax.gov.ua → Стан розрахунків з бюджетом.</i>",
+        ep_s, vz_s, esv_s
+    );
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "ЄП — задати/оновити IBAN", "callback_data": "cb:set_req:ep" }],
+            [{ "text": "ВЗ — задати/оновити IBAN", "callback_data": "cb:set_req:vz" }],
+            [{ "text": "ЄСВ — задати/оновити IBAN", "callback_data": "cb:set_req:esv" }],
+            [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
+        ]
+    });
+    if let Some(mid) = edit_message_id {
+        let _ = state
+            .tg
+            .edit_message_text(user.chat_id, mid, &text, Some("HTML"), Some(markup))
+            .await;
+    } else {
+        let _ = state
+            .tg
+            .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+            .await;
+    }
+}
+
+async fn send_profile_menu(state: &AppState, user: &UserSettings, edit_message_id: Option<i64>) {
+    let text = format!(
+        "<b>🪪 Профіль платника для XML (F0103309)</b>\n\n\
+        • <b>ПІБ:</b> {}\n\
+        • <b>ІПН (РНОКПП):</b> {}\n\
+        • <b>Код ДПІ:</b> {}\n\
+        • <b>Основний КВЕД:</b> {}",
+        if user.full_name.is_empty() { "не задано" } else { &user.full_name },
+        if user.tin.is_empty() { "не задано" } else { &user.tin },
+        if user.sti_code.is_empty() { "не задано" } else { &user.sti_code },
+        escape_html(&user.kved)
+    );
+    let markup = json!({
+        "inline_keyboard": [
+            [{ "text": "✏️ Заповнити / оновити профіль", "callback_data": "cb:profile_prompt" }],
+            [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
+        ]
+    });
+    if let Some(mid) = edit_message_id {
+        let _ = state
+            .tg
+            .edit_message_text(user.chat_id, mid, &text, Some("HTML"), Some(markup))
+            .await;
+    } else {
+        let _ = state
+            .tg
+            .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+            .await;
+    }
+}
+
+async fn handle_taxpayer_profile_input(state: &AppState, user: &UserSettings, raw: &str) {
+    let lines: Vec<&str> = raw.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if lines.len() < 3 {
+        send_err(
+            state,
+            user.chat_id,
+            "Потрібно щонайменше 3 рядки:\n1) ПІБ\n2) ІПН (10 цифр)\n3) Код ДПІ (4 цифри)\n4) КВЕД (необов'язково)",
+        )
+        .await;
+        return;
+    }
+    let full_name = lines[0];
+    let tin = lines[1];
+    let sti = lines[2];
+    let kved = lines.get(3).copied().unwrap_or("62.01");
+
+    if tin.len() != 10 || !tin.chars().all(|c| c.is_ascii_digit()) {
+        send_err(state, user.chat_id, "ІПН (2-й рядок) має містити рівно 10 цифр.").await;
+        return;
+    }
+    if sti.len() != 4 || !sti.chars().all(|c| c.is_ascii_digit()) {
+        send_err(state, user.chat_id, "Код ДПІ (3-й рядок) має містити рівно 4 цифри (наприклад, 2650).").await;
+        return;
+    }
+
+    if let Err(e) = state
+        .db
+        .set_taxpayer_profile(user.user_id, full_name, tin, sti, kved)
+    {
+        send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
+        return;
+    }
+    let _ = state.db.set_pending_action(user.user_id, "");
+    if let Ok(Some(fresh)) = state.db.get_user(user.user_id) {
+        let _ = state
+            .tg
+            .send_message(user.chat_id, "✅ Профіль платника для XML збережено!", None, None)
+            .await;
+        send_profile_menu(state, &fresh, None).await;
+    }
+}
+
+async fn handle_tax_requisite_input(
+    state: &AppState,
+    user: &UserSettings,
+    kind: &str,
+    raw: &str,
+) {
+    let lines: Vec<&str> = raw.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if lines.len() < 3 {
+        send_err(
+            state,
+            user.chat_id,
+            "Потрібно 3 рядки:\n1) IBAN (29 символів, UA...)\n2) ЄДРПОУ (8 цифр)\n3) Назва отримувача",
+        )
+        .await;
+        return;
+    }
+    let iban = normalize_iban(lines[0]);
+    let edrpou = lines[1].trim();
+    let name = lines[2];
+
+    if !is_valid_ua_iban(&iban) {
+        send_err(state, user.chat_id, "Некоректний IBAN (має бути UA + 27 символів, разом 29).").await;
+        return;
+    }
+    if !is_valid_edrpou(edrpou) {
+        send_err(state, user.chat_id, "Некоректний ЄДРПОУ (8 або 10 цифр).").await;
+        return;
+    }
+
+    if let Err(e) = state.db.set_tax_requisite(user.user_id, kind, &iban, edrpou, name) {
+        send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
+        return;
+    }
+    let _ = state.db.set_pending_action(user.user_id, "");
+    if let Ok(Some(fresh)) = state.db.get_user(user.user_id) {
+        let _ = state
+            .tg
+            .send_message(
+                user.chat_id,
+                &format!("✅ Реквізити {} збережено!", tax_kind_label(kind)),
+                None,
+                None,
+            )
+            .await;
+        send_requisites_menu(state, &fresh, None).await;
+    }
+}
+
+async fn cmd_pay(state: &AppState, user: &UserSettings, args: &[&str]) {
+    let (year, q) = match parse_year_quarter(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            send_err(state, user.chat_id, &msg).await;
+            return;
+        }
+    };
+
+    let txs = match state.db.list_transactions_by_year(user.user_id, year) {
+        Ok(v) => v,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
+            return;
+        }
+    };
+    let s = compute_quarter_summary(&txs, year, q, user);
+    let mut payments: Vec<(&str, String, f64, String)> = Vec::new();
+
+    if user.fop_group == 3 {
+        if s.ep_quarter_uah > 0.0 {
+            payments.push((
+                "ep",
+                format!("Єдиний податок (ЄП {:.0}%) за Q{} {}", user.ep_percent, q, year),
+                s.ep_quarter_uah,
+                format!("101 Сплата єдиного податку за Q{} {} року", q, year),
+            ));
+        }
+        if s.vz_quarter_uah > 0.0 {
+            payments.push((
+                "vz",
+                format!("Військовий збір (ВЗ {:.0}%) за Q{} {}", user.vz_percent, q, year),
+                s.vz_quarter_uah,
+                format!("101 Сплата військового збору за Q{} {} року", q, year),
+            ));
+        }
+    }
+
+    if !user.esv_exempt {
+        let esv_q = round2(user.esv_monthly_uah * 3.0);
+        if esv_q > 0.0 {
+            payments.push((
+                "esv",
+                format!("ЄСВ за Q{} {}", q, year),
+                esv_q,
+                format!("101 Сплата ЄСВ за Q{} {} року", q, year),
+            ));
+        }
+    }
+
+    if payments.is_empty() {
+        let _ = state
+            .tg
+            .send_message(
+                user.chat_id,
+                &format!("За Q{} {} немає сум до сплати (0.00 грн).", q, year),
+                None,
+                None,
+            )
+            .await;
+        return;
+    }
+
+    let mut missing_kinds = Vec::new();
+    for (kind, title, amount, purpose) in payments {
+        if !user.has_tax_requisite(kind) {
+            missing_kinds.push(tax_kind_label(kind));
+            continue;
+        }
+        let (iban, edrpou, name) = user.tax_requisite(kind);
+        match build_nbu_qr_url(name, iban, amount, edrpou, &purpose) {
+            Ok(url) => match render_qr_png(&url) {
+                Ok(png) => {
+                    let caption = format!(
+                        "<b>💳 {}</b>\n\
+                        Сума: <b>{}</b>\n\
+                        IBAN: <code>{}</code>\n\
+                        ЄДРПОУ: <code>{}</code>\n\
+                        Отримувач: {}\n\
+                        Призначення: <code>{}</code>\n\n\
+                        Відкрий QR у Monobank / Приват24 або перейди за посиланням:\n{}",
+                        escape_html(&title),
+                        format_uah(amount),
+                        iban,
+                        edrpou,
+                        escape_html(name),
+                        escape_html(&purpose),
+                        url
+                    );
+                    let filename = format!("nbu_qr_{}_q{}_{}.png", kind, q, year);
+                    if let Err(e) = state
+                        .tg
+                        .send_photo(user.chat_id, &filename, png, &caption, Some("HTML"))
+                        .await
+                    {
+                        send_err(state, user.chat_id, &format!("Не вдалося надіслати QR: {}", e))
+                            .await;
+                    }
+                }
+                Err(e) => send_err(state, user.chat_id, &format!("Помилка генерації QR: {}", e)).await,
+            },
+            Err(e) => send_err(state, user.chat_id, &format!("Невірні реквізити {}: {}", kind, e)).await,
+        }
+    }
+
+    if !missing_kinds.is_empty() {
+        let markup = json!({
+            "inline_keyboard": [
+                [{ "text": "💳 Налаштувати реквізити (IBAN)", "callback_data": "cb:req_menu" }]
+            ]
+        });
+        let text = format!(
+            "⚠️ Не задано реквізити для: <b>{}</b>.\nДодай IBAN та ЄДРПОУ в налаштуваннях, і я згенерую НБУ QR-коди для оплати в 1 клік.",
+            missing_kinds.join(", ")
+        );
+        let _ = state
+            .tg
+            .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+            .await;
+    }
+}
+
+async fn cmd_xml(state: &AppState, user: &UserSettings, args: &[&str]) {
+    let (year, q) = match parse_year_quarter(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            send_err(state, user.chat_id, &msg).await;
+            return;
+        }
+    };
+
+    if user.fop_group != 3 {
+        send_err(
+            state,
+            user.chat_id,
+            "Генерація XML (F0103309) зараз підтримується лише для ФОП 3 групи.",
+        )
+        .await;
+        return;
+    }
+
+    if !user.has_taxpayer_profile() {
+        let markup = json!({
+            "inline_keyboard": [
+                [{ "text": "🪪 Заповнити профіль для XML", "callback_data": "cb:profile_menu" }]
+            ]
+        });
+        let _ = state
+            .tg
+            .send_message(
+                user.chat_id,
+                "⚠️ Щоб сформувати XML-декларацію <code>F0103309</code>, заповни ПІБ, ІПН (10 цифр) та код ДПІ (4 цифри).",
+                Some("HTML"),
+                Some(markup),
+            )
+            .await;
+        return;
+    }
+
+    let txs = match state.db.list_transactions_by_year(user.user_id, year) {
+        Ok(v) => v,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Помилка БД: {}", e)).await;
+            return;
+        }
+    };
+    let today = kyiv_now().date_naive();
+
+    match generate_f0103309_xml(user, year, q, &txs, today) {
+        Ok((filename, bytes)) => {
+            let caption = format!(
+                "Декларація F0103309 за Q{} {} (windows-1251).\n\n\
+                Як подати:\n\
+                1. Відкрий cabinet.tax.gov.ua → Введення звітності → Імпорт.\n\
+                2. Завантаж цей XML-файл, перевір рядки (та за потреби додай Додаток 1 ЄСВ).\n\
+                3. Підпиши КЕП / Дія.Підписом і натисни «Відправити».",
+                q, year
+            );
+            if let Err(e) = state
+                .tg
+                .send_document(
+                    user.chat_id,
+                    &filename,
+                    bytes,
+                    &caption,
+                    "application/xml",
+                )
+                .await
+            {
+                send_err(state, user.chat_id, &format!("Не вдалося надіслати XML: {}", e)).await;
+            }
+        }
+        Err(e) => send_err(state, user.chat_id, &e.to_string()).await,
+    }
+}
+
+async fn handle_ok5_pdf(state: &AppState, user: &UserSettings, doc: &Document) {
+    let _ = state
+        .tg
+        .send_message(user.chat_id, "📄 Отримав PDF. Перевіряю довідку ОК-5...", None, None)
+        .await;
+
+    if doc.file_size.unwrap_or(0) > 10 * 1024 * 1024 {
+        send_err(state, user.chat_id, "Файл завеликий (максимум 10 МБ).").await;
+        return;
+    }
+
+    let file_path = match state.tg.get_file(&doc.file_id).await {
+        Ok(p) => p,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Не вдалося отримати файл: {}", e)).await;
+            return;
+        }
+    };
+    let bytes = match state.tg.download_file(&file_path).await {
+        Ok(b) => b,
+        Err(e) => {
+            send_err(state, user.chat_id, &format!("Не вдалося завантажити PDF: {}", e)).await;
+            return;
+        }
+    };
+    let text = match extract_pdf_text(&bytes).await {
+        Ok(t) => t,
+        Err(e) => {
+            send_err(state, user.chat_id, &e.to_string()).await;
+            return;
+        }
+    };
+
+    let (rep_year, _, _) = active_reporting_quarter(kyiv_now().date_naive());
+    match parse_ok5_text(&text, Some(rep_year)) {
+        Ok(report) => {
+            let msg = format_ok5_report(&report, user.esv_monthly_uah);
+            let markup = if report.missing_months.is_empty() && !user.esv_exempt {
+                Some(json!({
+                    "inline_keyboard": [
+                        [{ "text": "🛡 Увімкнути звільнення від ЄСВ", "callback_data": "cb:set_esv:1" }]
+                    ]
+                }))
+            } else {
+                None
+            };
+            let _ = state
+                .tg
+                .send_message(user.chat_id, &msg, Some("HTML"), markup)
+                .await;
+        }
+        Err(e) => send_err(state, user.chat_id, &e.to_string()).await,
+    }
 }
 
 async fn cmd_sync(state: Arc<AppState>, user: UserSettings, args: &[&str]) {
@@ -1818,7 +2367,13 @@ async fn cmd_export(state: &AppState, user: &UserSettings, args: &[&str]) {
     );
     if let Err(e) = state
         .tg
-        .send_document(user.chat_id, &filename, bytes, &caption)
+        .send_document(
+            user.chat_id,
+            &filename,
+            bytes,
+            &caption,
+            "text/csv; charset=utf-8",
+        )
         .await
     {
         send_err(
@@ -1847,6 +2402,10 @@ async fn cmd_deadlines(state: &AppState, user: &UserSettings) {
             item.days_left,
             escape_html(&item.note)
         ));
+    }
+
+    if user.esv_exempt {
+        text.push_str("<i>🛡 Щоб перевірити ЄСВ за всі 12 місяців — просто перешли мені PDF довідки ОК-5 із Дії або portal.pfu.gov.ua.</i>");
     }
 
     let _ = state

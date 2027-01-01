@@ -19,6 +19,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 aes-gcm = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
+qrcode = "0.14"
+png = "0.17"
+encoding_rs = "0.8"
 
 [profile.release]
 lto = true

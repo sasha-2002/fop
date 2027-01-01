@@ -9,6 +9,12 @@ use tracing::warn;
 pub struct TelegramClient {
     http: reqwest::Client,
     base_url: String,
+    file_base_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileInfo {
+    file_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +45,18 @@ pub struct Message {
     pub chat: Chat,
     pub from: Option<User>,
     pub text: Option<String>,
+    pub document: Option<Document>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Document {
+    pub file_id: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -68,7 +86,12 @@ impl TelegramClient {
             .user_agent("fop-bot/0.2")
             .build()?;
         let base_url = format!("https://api.telegram.org/bot{}", token);
-        Ok(Self { http, base_url })
+        let file_base_url = format!("https://api.telegram.org/file/bot{}", token);
+        Ok(Self {
+            http,
+            base_url,
+            file_base_url,
+        })
     }
 
     pub async fn get_updates(&self, offset: i64, timeout_secs: u64) -> Result<Vec<Update>> {
@@ -270,17 +293,88 @@ impl TelegramClient {
         }
     }
 
+    pub async fn get_file(&self, file_id: &str) -> Result<String> {
+        let url = format!("{}/getFile", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({ "file_id": file_id }))
+            .send()
+            .await
+            .context("Telegram getFile request failed")?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Telegram getFile HTTP {}: {}", status, body));
+        }
+        let parsed: ApiResponse<FileInfo> =
+            serde_json::from_str(&body).context("Failed to parse Telegram getFile JSON")?;
+        parsed
+            .result
+            .and_then(|f| f.file_path)
+            .ok_or_else(|| anyhow!("Telegram getFile returned empty file_path"))
+    }
+
+    pub async fn download_file(&self, file_path: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/{}", self.file_base_url, file_path);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("Failed to download Telegram file")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Telegram file download HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().await.context("Failed to read file bytes")?;
+        if bytes.len() > 10 * 1024 * 1024 {
+            return Err(anyhow!("Файл завеликий (ліміт 10 МБ)."));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    pub async fn send_photo(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        png_bytes: Vec<u8>,
+        caption: &str,
+        parse_mode: Option<&str>,
+    ) -> Result<()> {
+        let url = format!("{}/sendPhoto", self.base_url);
+        let part = multipart::Part::bytes(png_bytes)
+            .file_name(filename.to_string())
+            .mime_str("image/png")?;
+
+        let mut form = multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("caption", caption.to_string())
+            .part("photo", part);
+        if let Some(pm) = parse_mode {
+            form = form.text("parse_mode", pm.to_string());
+        }
+
+        let resp = self.http.post(&url).multipart(form).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Telegram sendPhoto HTTP {}: {}", status, body));
+        }
+        Ok(())
+    }
+
     pub async fn send_document(
         &self,
         chat_id: i64,
         filename: &str,
         bytes: Vec<u8>,
         caption: &str,
+        mime_type: &str,
     ) -> Result<()> {
         let url = format!("{}/sendDocument", self.base_url);
         let part = multipart::Part::bytes(bytes)
             .file_name(filename.to_string())
-            .mime_str("text/csv; charset=utf-8")?;
+            .mime_str(mime_type)?;
 
         let form = multipart::Form::new()
             .text("chat_id", chat_id.to_string())

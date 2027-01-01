@@ -5,9 +5,12 @@ mod db;
 mod gemini;
 mod monobank;
 mod nbu;
+mod nbu_qr;
+mod ok5;
 mod scheduler;
 mod tax;
 mod telegram;
+mod xml_decl;
 
 use anyhow::Result;
 use chrono::NaiveDate;
