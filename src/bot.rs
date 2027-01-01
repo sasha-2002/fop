@@ -11,11 +11,12 @@ use crate::db::{
     DEFAULT_LIMIT_GROUP_3,
 };
 use crate::gemini::GeminiClient;
-use crate::monobank::MonobankService;
+use crate::monobank::{MonobankService, SyncMode};
 use crate::nbu::{currency_label, parse_currency_code, NbuClient};
 use crate::tax::{
-    compute_quarter_summary, date_to_quarter, export_csv, format_context_for_ai, format_minor,
-    format_uah, kyiv_now, prev_quarter_start, round2, upcoming_deadlines,
+    active_reporting_quarter, compute_quarter_summary, date_to_quarter, export_csv,
+    format_context_for_ai, format_minor, format_uah, kyiv_now, prev_quarter_start, round2,
+    upcoming_deadlines,
 };
 use crate::telegram::{
     escape_html, main_keyboard, BotCommand, CallbackQuery, Message, TelegramClient,
@@ -37,7 +38,7 @@ pub fn bot_commands() -> Vec<BotCommand> {
         BotCommand { command: "start".into(), description: "Почати роботу та налаштувати ФОП".into() },
         BotCommand { command: "status".into(), description: "Зведення, податки й ліміт".into() },
         BotCommand { command: "settings".into(), description: "Налаштування (Monobank, група, ЄСВ)".into() },
-        BotCommand { command: "sync".into(), description: "Синхронізувати з 1-го числа попереднього кварталу".into() },
+        BotCommand { command: "sync".into(), description: "Синхронізація Monobank (швидка / повна)".into() },
         BotCommand { command: "sync_year".into(), description: "Завантажити весь рік із Monobank".into() },
         BotCommand { command: "declaration".into(), description: "Цифри для декларації в Дії / ЕКПП".into() },
         BotCommand { command: "quarter".into(), description: "Деталі за квартал: /quarter [рік] [1-4]".into() },
@@ -154,7 +155,7 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             "/status" => cmd_status(&state, &user).await,
             "/quarter" => cmd_quarter(&state, &user, &args).await,
             "/declaration" => cmd_declaration(&state, &user, &args).await,
-            "/sync" => cmd_sync(state.clone(), user).await,
+            "/sync" => cmd_sync(state.clone(), user, &args).await,
             "/sync_year" => cmd_sync_year(state.clone(), user, &args).await,
             "/txs" => cmd_txs(&state, &user, &args).await,
             "/toggle" => cmd_toggle(&state, &user, &args).await,
@@ -338,12 +339,19 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
         "cb:export_csv" => {
             cmd_export(&state, &user, &[]).await;
         }
-        "cb:sync_30" => {
-            cmd_sync(state.clone(), user).await;
+        "cb:sync_fast" => {
+            run_sync(state.clone(), user, SyncMode::Fast).await;
+        }
+        "cb:sync_full" | "cb:sync_30" => {
+            run_sync(state.clone(), user, SyncMode::Full).await;
         }
         "cb:sync_year" => {
             let y_str = kyiv_now().date_naive().format("%Y").to_string();
             cmd_sync_year(state.clone(), user, &[y_str.as_str()]).await;
+        }
+        other if other.starts_with("cb:sync_year:") => {
+            let y_str = &other["cb:sync_year:".len()..];
+            cmd_sync_year(state.clone(), user, &[y_str]).await;
         }
         "cb:reset_confirm" => {
             let text = "<b>⚠️ Підтвердження очищення</b>\n\n\
@@ -429,7 +437,7 @@ async fn cmd_help(state: &AppState, chat_id: i64) {
         /status — поточний період, податки й ліміт\n\
         /quarter [рік] [1-4] — звіт за квартал\n\
         /declaration [рік] [1-4] — цифри для Дії / ЕКПП\n\
-        /sync — синхронізація Monobank з 1-го числа попереднього кварталу\n\
+        /sync [fast|full] — синхронізація Monobank (швидка або повна)\n\
         /sync_year [рік] — завантаження всього року з Monobank\n\
         /txs [квартал] — список операцій із #ID\n\
         /toggle &lt;ID&gt; — включити/виключити операцію\n\
@@ -587,9 +595,10 @@ async fn send_mono_menu(state: &AppState, user: &UserSettings, message_id: i64) 
         json!({
             "inline_keyboard": [
                 [
-                    { "text": "🔄 Синхр. (з мин. кв.)", "callback_data": "cb:sync_30" },
-                    { "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }
+                    { "text": "⚡ Швидка синхр.", "callback_data": "cb:sync_fast" },
+                    { "text": "🔄 Повна (з мин. кв.)", "callback_data": "cb:sync_full" }
                 ],
+                [{ "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }],
                 [{ "text": "🔗 Оновити токен", "callback_data": "cb:mono_connect_prompt" }],
                 [{ "text": "🔌 Відключити Monobank", "callback_data": "cb:mono_disconnect" }],
                 [{ "text": "⬅️ Назад", "callback_data": "cb:settings" }]
@@ -685,9 +694,10 @@ async fn handle_mono_token_input(state: &AppState, user: &UserSettings, raw_toke
             let markup = json!({
                 "inline_keyboard": [
                     [
-                        { "text": "🔄 Синхр. (з мин. кв.)", "callback_data": "cb:sync_30" },
-                        { "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }
+                        { "text": "⚡ Швидка синхр.", "callback_data": "cb:sync_fast" },
+                        { "text": "🔄 Повна (з мин. кв.)", "callback_data": "cb:sync_full" }
                     ],
+                    [{ "text": "📥 Завантажити рік", "callback_data": "cb:sync_year" }],
                     [{ "text": "⚙️ Налаштування", "callback_data": "cb:settings" }]
                 ]
             });
@@ -753,7 +763,8 @@ async fn handle_custom_limit_input(state: &AppState, user: &UserSettings, raw: &
 
 async fn cmd_status(state: &AppState, user: &UserSettings) {
     let today = kyiv_now().date_naive();
-    let (year, q) = date_to_quarter(today);
+    let (year, q, is_reporting) = active_reporting_quarter(today);
+    let (cur_year, cur_q) = date_to_quarter(today);
     let txs = match state.db.list_transactions_by_year(user.user_id, year) {
         Ok(v) => v,
         Err(e) => {
@@ -762,6 +773,39 @@ async fn cmd_status(state: &AppState, user: &UserSettings) {
         }
     };
     let s = compute_quarter_summary(&txs, year, q, user);
+    let cur_quarter_note = if (cur_year, cur_q) != (year, q) {
+        let cur_txs = if cur_year == year {
+            txs.clone()
+        } else {
+            state
+                .db
+                .list_transactions_by_year(user.user_id, cur_year)
+                .unwrap_or_default()
+        };
+        let cur_s = compute_quarter_summary(&cur_txs, cur_year, cur_q, user);
+        if cur_s.tx_count > 0 {
+            if user.fop_group == 3 {
+                format!(
+                    "\n<b>Поточний Q{} {}:</b> {} (ЄП + ВЗ: {})\n",
+                    cur_q,
+                    cur_year,
+                    format_uah(cur_s.quarter_income_uah),
+                    format_uah(cur_s.total_tax_quarter_uah)
+                )
+            } else {
+                format!(
+                    "\n<b>Поточний Q{} {}:</b> {}\n",
+                    cur_q,
+                    cur_year,
+                    format_uah(cur_s.quarter_income_uah)
+                )
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     let last_sync = if user.last_mono_sync.is_empty() {
         "ще не було"
     } else {
@@ -812,20 +856,27 @@ async fn cmd_status(state: &AppState, user: &UserSettings) {
         )
     };
 
+    let period_suffix = if is_reporting {
+        " (звітний період)"
+    } else {
+        ""
+    };
+
     let text = format!(
-        "<b>📊 {} — Q{} {}</b>\n\n\
+        "<b>📊 {} — Q{} {}{}</b>\n\n\
         <b>Дохід за Q{}:</b> {}\n\
         <b>Операцій враховано:</b> {} (виключено: {})\n\n\
         {}\
         <b>З початку {} року (наростаючим):</b>\n\
         • Дохід: {}\n\
         • Ліміт використано: {:.2}% із {} (залишок {})\n\
-        • ЄСВ: {}\n\n\
+        • ЄСВ: {}\n{}\n\
         <b>Найближчий дедлайн:</b>\n{}\n\n\
         <i>Mono: {} | Gemini: {} | Остання синхр.: {}</i>",
         escape_html(&user.profile_label()),
         s.quarter,
         s.year,
+        period_suffix,
         s.quarter,
         format_uah(s.quarter_income_uah),
         s.tx_count,
@@ -841,6 +892,7 @@ async fn cmd_status(state: &AppState, user: &UserSettings) {
         } else {
             "потрібна сплата щоквартально"
         },
+        cur_quarter_note,
         next_deadline,
         mono_status,
         ai_status,
@@ -1019,7 +1071,79 @@ async fn cmd_declaration(state: &AppState, user: &UserSettings, args: &[&str]) {
     let _ = state.tg.send_message(user.chat_id, &text, Some("HTML"), None).await;
 }
 
-async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
+async fn cmd_sync(state: Arc<AppState>, user: UserSettings, args: &[&str]) {
+    if !user.has_monobank() {
+        let markup = json!({
+            "inline_keyboard": [
+                [{ "text": "🏦 Підключити Monobank", "callback_data": "cb:mono_menu" }]
+            ]
+        });
+        let _ = state
+            .tg
+            .send_message(
+                user.chat_id,
+                "Monobank ще не підключено. Натисни кнопку нижче або /settings.",
+                None,
+                Some(markup),
+            )
+            .await;
+        return;
+    }
+
+    match args.first().map(|s| s.to_lowercase()).as_deref() {
+        Some("fast") | Some("швидка") => run_sync(state, user, SyncMode::Fast).await,
+        Some("full") | Some("повна") => run_sync(state, user, SyncMode::Full).await,
+        _ => send_sync_menu(&state, &user).await,
+    }
+}
+
+async fn send_sync_menu(state: &AppState, user: &UserSettings) {
+    let today = kyiv_now().date_naive();
+    let (rep_year, _rep_q, _is_rep) = active_reporting_quarter(today);
+    let (cur_year, _cur_q) = date_to_quarter(today);
+    let start_date = prev_quarter_start(today);
+
+    let last_sync = if user.last_mono_sync.is_empty() {
+        "ще не виконувалась"
+    } else {
+        &user.last_mono_sync
+    };
+
+    let mut rows = vec![
+        json!([{ "text": "⚡ Швидка (лише нові з останньої синхр.)", "callback_data": "cb:sync_fast" }]),
+        json!([{
+            "text": format!("🔄 Повна (з {})", start_date),
+            "callback_data": "cb:sync_full"
+        }]),
+        json!([{
+            "text": format!("📥 Завантажити весь {} рік", rep_year),
+            "callback_data": format!("cb:sync_year:{}", rep_year)
+        }]),
+    ];
+    if rep_year != cur_year {
+        rows.push(json!([{
+            "text": format!("📥 Завантажити весь {} рік", cur_year),
+            "callback_data": format!("cb:sync_year:{}", cur_year)
+        }]));
+    }
+
+    let text = format!(
+        "<b>🔄 Обери режим синхронізації Monobank</b>\n\n\
+        • <b>⚡ Швидка:</b> пропускає вже завантажені місяці та кешує список рахунків — лише нові операції.\n\
+        • <b>🔄 Повна:</b> перевіряє всі періоди від 1-го числа попереднього кварталу (<code>{}</code>).\n\n\
+        <i>Остання синхронізація: {}</i>",
+        start_date,
+        escape_html(last_sync)
+    );
+
+    let markup = json!({ "inline_keyboard": rows });
+    let _ = state
+        .tg
+        .send_message(user.chat_id, &text, Some("HTML"), Some(markup))
+        .await;
+}
+
+async fn run_sync(state: Arc<AppState>, user: UserSettings, mode: SyncMode) {
     if !user.has_monobank() {
         let markup = json!({
             "inline_keyboard": [
@@ -1076,17 +1200,21 @@ async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
         .unwrap_or_else(|| Utc::now().timestamp() - 150 * 24 * 60 * 60);
     let to_unix = Utc::now().timestamp();
 
-    let status_msg_id = state
-        .tg
-        .send_message_returning_id(
-            user.chat_id,
-            &format!(
+    let header_text = match mode {
+        SyncMode::Fast => {
+            "⚡ Запускаю <b>швидку синхронізацію</b> Monobank (лише нові операції з останнього разу)...\n<i>Ліміт API: 1 запит/хв. Прогрес оновлюватиметься в цьому повідомленні.</i>".to_string()
+        }
+        SyncMode::Full => {
+            format!(
                 "🔄 Синхронізую твої ФОП-рахунки Monobank з <b>{}</b> (від 1-го числа попереднього кварталу)...\n<i>Ліміт API: 1 запит/хв. Прогрес оновлюватиметься в цьому повідомленні.</i>",
                 start_date
-            ),
-            Some("HTML"),
-            None,
-        )
+            )
+        }
+    };
+
+    let status_msg_id = state
+        .tg
+        .send_message_returning_id(user.chat_id, &header_text, Some("HTML"), None)
         .await
         .ok()
         .flatten();
@@ -1106,13 +1234,14 @@ async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
 
     let res = state
         .mono
-        .sync_range(
+        .sync_with_mode(
             user.user_id,
             &token,
             &state.db,
             &state.nbu,
             from_unix,
             to_unix,
+            mode,
             |p| {
                 info!("sync user={} progress: {}", user.user_id, p.replace('\n', " "));
                 let _ = prog_tx.send(p);
@@ -1123,10 +1252,10 @@ async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
     let _ = prog_task.await;
 
     if let Some(mid) = status_msg_id {
-        let done_text = if res.is_ok() {
-            format!("✅ Синхронізація з <b>{}</b> завершена!", start_date)
-        } else {
-            "⚠️ Синхронізація завершилась із помилкою.".to_string()
+        let done_text = match (&res, mode) {
+            (Ok(_), SyncMode::Fast) => "⚡ Швидка синхронізація завершена!".to_string(),
+            (Ok(_), SyncMode::Full) => format!("✅ Повна синхронізація з <b>{}</b> завершена!", start_date),
+            (Err(_), _) => "⚠️ Синхронізація завершилась із помилкою.".to_string(),
         };
         let _ = state
             .tg
@@ -1136,13 +1265,20 @@ async fn cmd_sync(state: Arc<AppState>, user: UserSettings) {
 
     match res {
         Ok(summary) => {
+            let title = match mode {
+                SyncMode::Fast => "⚡ Швидка синхронізація завершена",
+                SyncMode::Full => "✅ Повна синхронізація завершена",
+            };
             let mut msg = format!(
-                "<b>✅ Синхронізація завершена</b>\n\n\
+                "<b>{}</b>\n\n\
                 • Знайдено ФОП-рахунків: {}\n\
+                • Періодів оброблено: {}\n\
                 • Отримано надходжень: {}\n\
                 • Нових операцій: <b>{}</b>\n\
                 • Вже були в базі: {}",
+                title,
                 summary.accounts_found,
+                summary.chunks_processed,
                 summary.fetched_inflows,
                 summary.new_transactions.len(),
                 summary.skipped_existing
@@ -1299,13 +1435,14 @@ async fn cmd_sync_year(state: Arc<AppState>, user: UserSettings, args: &[&str]) 
 
         let res = state
             .mono
-            .sync_range(
+            .sync_with_mode(
                 user.user_id,
                 &token,
                 &state.db,
                 &state.nbu,
                 from_unix,
                 to_unix,
+                SyncMode::Full,
                 |p| {
                     info!("sync_year user={} progress: {}", user.user_id, p.replace('\n', " "));
                     let _ = prog_tx.send(p);
@@ -1817,10 +1954,11 @@ async fn handle_ai_chat(state: &AppState, user: &UserSettings, question: &str) {
 
 fn parse_year_quarter(args: &[&str]) -> Result<(i32, u32), String> {
     let today = kyiv_now().date_naive();
-    let (cur_year, cur_q) = date_to_quarter(today);
+    let (cur_year, _cur_q) = date_to_quarter(today);
+    let (rep_year, rep_q, _is_reporting) = active_reporting_quarter(today);
 
     match args.len() {
-        0 => Ok((cur_year, cur_q)),
+        0 => Ok((rep_year, rep_q)),
         1 => {
             let v = args[0].trim().trim_start_matches(['Q', 'q']);
             let num = v

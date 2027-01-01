@@ -14,6 +14,33 @@ use crate::tax::{date_to_quarter, round2};
 
 const MONO_MIN_INTERVAL: Duration = Duration::from_secs(61);
 const CHUNK_SECONDS: i64 = 31 * 24 * 60 * 60;
+const FAST_SYNC_OVERLAP_SECONDS: i64 = 3 * 24 * 60 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    Fast,
+    Full,
+}
+
+/// Computes the starting unix timestamp for syncing an account.
+/// In `Fast` mode, starts 3 days before the last synced watermark (clamped to `default_from_unix`).
+/// Returns `None` when the account is already synced up to `to_unix`.
+pub fn compute_account_from_unix(
+    mode: SyncMode,
+    watermark: Option<i64>,
+    default_from_unix: i64,
+    to_unix: i64,
+) -> Option<i64> {
+    let from = match (mode, watermark) {
+        (SyncMode::Fast, Some(prev_to)) => (prev_to - FAST_SYNC_OVERLAP_SECONDS).max(default_from_unix),
+        _ => default_from_unix,
+    };
+    if from >= to_unix {
+        None
+    } else {
+        Some(from)
+    }
+}
 
 #[derive(Clone)]
 pub struct MonobankService {
@@ -232,66 +259,121 @@ impl MonobankService {
         Ok(all)
     }
 
-    pub async fn sync_range<F>(
+    pub async fn sync_with_mode<F>(
         &self,
         user_id: i64,
         token: &str,
         db: &Db,
         nbu: &NbuClient,
-        from_unix: i64,
+        default_from_unix: i64,
         to_unix: i64,
+        mode: SyncMode,
         mut on_progress: F,
     ) -> Result<SyncSummary>
     where
         F: FnMut(String),
     {
-        let accounts = self.fetch_fop_accounts(user_id, token).await?;
+        let accounts: Vec<MonoAccount> = if mode == SyncMode::Fast {
+            let cached = db.list_user_accounts(user_id)?;
+            if !cached.is_empty() {
+                cached
+                    .into_iter()
+                    .map(|a| MonoAccount {
+                        id: a.id,
+                        iban: a.iban,
+                        currency_code: a.currency_code,
+                        account_type: a.account_type,
+                        balance: a.balance,
+                    })
+                    .collect()
+            } else {
+                let fetched = self.fetch_fop_accounts(user_id, token).await?;
+                for acc in &fetched {
+                    db.upsert_account(
+                        user_id,
+                        &AccountRow {
+                            id: acc.id.clone(),
+                            iban: acc.iban.clone(),
+                            currency_code: acc.currency_code,
+                            account_type: acc.account_type.clone(),
+                            balance: acc.balance,
+                        },
+                    )?;
+                }
+                fetched
+            }
+        } else {
+            let fetched = self.fetch_fop_accounts(user_id, token).await?;
+            for acc in &fetched {
+                db.upsert_account(
+                    user_id,
+                    &AccountRow {
+                        id: acc.id.clone(),
+                        iban: acc.iban.clone(),
+                        currency_code: acc.currency_code,
+                        account_type: acc.account_type.clone(),
+                        balance: acc.balance,
+                    },
+                )?;
+            }
+            fetched
+        };
+
         let mut summary = SyncSummary {
             accounts_found: accounts.len(),
             ..Default::default()
         };
-
-        for acc in &accounts {
-            db.upsert_account(
-                user_id,
-                &AccountRow {
-                    id: acc.id.clone(),
-                    iban: acc.iban.clone(),
-                    currency_code: acc.currency_code,
-                    account_type: acc.account_type.clone(),
-                    balance: acc.balance,
-                },
-            )?;
-        }
 
         if accounts.is_empty() {
             on_progress("ФОП-рахунків у Monobank не знайдено.".to_string());
             return Ok(summary);
         }
 
-        let mut chunks = Vec::new();
-        let mut start = from_unix;
-        while start < to_unix {
-            let end = (start + CHUNK_SECONDS).min(to_unix);
-            chunks.push((start, end));
-            start = end + 1;
-        }
-        // Fetch newest periods first so recent quarter data appears in the first minutes.
-        chunks.reverse();
-
-        let total_steps = accounts.len() * chunks.len();
-        let mut step = 0usize;
+        // Build per-account chunk plan so total_steps is exact across all accounts.
+        let mut plan: Vec<(&MonoAccount, Option<i64>, Vec<(i64, i64)>)> = Vec::new();
+        let mut total_steps = 0usize;
 
         for acc in &accounts {
+            let meta_key = format!("mono_synced_to:{}", acc.id);
+            let watermark = db
+                .get_user_meta(user_id, &meta_key)?
+                .and_then(|v| v.parse::<i64>().ok());
+
+            let Some(acc_from) = compute_account_from_unix(mode, watermark, default_from_unix, to_unix)
+            else {
+                continue;
+            };
+
+            let mut chunks = Vec::new();
+            let mut start = acc_from;
+            while start < to_unix {
+                let end = (start + CHUNK_SECONDS).min(to_unix);
+                chunks.push((start, end));
+                start = end + 1;
+            }
+            // Fetch newest periods first so recent quarter data appears in the first minutes.
+            chunks.reverse();
+            total_steps += chunks.len();
+            plan.push((acc, watermark, chunks));
+        }
+
+        let mut step = 0usize;
+        let mode_label = match mode {
+            SyncMode::Fast => "Швидка синхронізація",
+            SyncMode::Full => "Повна синхронізація",
+        };
+
+        for (acc, prev_watermark, chunks) in plan {
             for &(chunk_from, chunk_to) in &chunks {
                 step += 1;
                 let from_d = unix_to_kyiv_date(chunk_from);
                 let to_d = unix_to_kyiv_date(chunk_to);
                 let remaining_calls = total_steps.saturating_sub(step) + 1;
                 on_progress(format!(
-                    "⏳ <b>Синхронізація {}/{}</b> (~{} хв залишилось)\n\
+                    "⏳ <b>{} {}/{}</b> (~{} хв залишилось)\n\
                     Рахунок: <b>{}</b> ({} .. {})\n\
                     <i>Нових знайдено: {} | Вже в базі: {}</i>",
+                    mode_label,
                     step,
                     total_steps,
                     remaining_calls,
@@ -349,6 +431,10 @@ impl MonobankService {
                     }
                 }
             }
+
+            let new_watermark = prev_watermark.unwrap_or(0).max(to_unix);
+            let meta_key = format!("mono_synced_to:{}", acc.id);
+            db.set_user_meta(user_id, &meta_key, &new_watermark.to_string())?;
         }
 
         let now_str = Utc::now()
@@ -409,6 +495,39 @@ pub fn should_auto_exclude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compute_account_from_unix() {
+        let default_from = 1_000_000;
+        let to_unix = 2_000_000;
+        let watermark = 1_800_000;
+
+        // Full mode always starts from default_from
+        assert_eq!(
+            compute_account_from_unix(SyncMode::Full, Some(watermark), default_from, to_unix),
+            Some(default_from)
+        );
+        // Fast mode without watermark falls back to default_from
+        assert_eq!(
+            compute_account_from_unix(SyncMode::Fast, None, default_from, to_unix),
+            Some(default_from)
+        );
+        // Fast mode with watermark uses watermark - 3 days overlap
+        assert_eq!(
+            compute_account_from_unix(SyncMode::Fast, Some(watermark), default_from, to_unix),
+            Some(watermark - FAST_SYNC_OVERLAP_SECONDS)
+        );
+        // Fast mode clamps to default_from when watermark - 3d is earlier
+        assert_eq!(
+            compute_account_from_unix(SyncMode::Fast, Some(default_from + 1000), default_from, to_unix),
+            Some(default_from)
+        );
+        // Already caught up (edge case where watermark - 3d >= to_unix)
+        assert_eq!(
+            compute_account_from_unix(SyncMode::Fast, Some(to_unix + 500_000), default_from, to_unix),
+            None
+        );
+    }
 
     #[test]
     fn test_should_auto_exclude_mono_usd_to_card_uah() {

@@ -57,6 +57,27 @@ pub fn prev_quarter_start(date: NaiveDate) -> NaiveDate {
     }
 }
 
+/// Returns `(year, quarter, is_reporting_period)`.
+/// While `today` is within the declaration/payment window for the immediately preceding quarter
+/// (40 days declaration + 10 days payment, shifted for weekends), returns that previous quarter
+/// with `is_reporting_period = true`. Otherwise returns the current calendar quarter.
+pub fn active_reporting_quarter(today: NaiveDate) -> (i32, u32, bool) {
+    let (cur_year, cur_q) = date_to_quarter(today);
+    let (prev_year, prev_q, prev_q_end) = match cur_q {
+        1 => (cur_year - 1, 4, NaiveDate::from_ymd_opt(cur_year - 1, 12, 31).unwrap()),
+        2 => (cur_year, 1, NaiveDate::from_ymd_opt(cur_year, 3, 31).unwrap()),
+        3 => (cur_year, 2, NaiveDate::from_ymd_opt(cur_year, 6, 30).unwrap()),
+        _ => (cur_year, 3, NaiveDate::from_ymd_opt(cur_year, 9, 30).unwrap()),
+    };
+    let decl_date = shift_weekend_to_monday(prev_q_end + Duration::days(40));
+    let pay_date = shift_weekend_to_monday(decl_date + Duration::days(10));
+    if today <= pay_date {
+        (prev_year, prev_q, true)
+    } else {
+        (cur_year, cur_q, false)
+    }
+}
+
 pub fn compute_quarter_summary(
     year_txs: &[TransactionRow],
     year: i32,
@@ -345,11 +366,18 @@ pub fn format_context_for_ai(db: &Db, user: &UserSettings) -> String {
         .unwrap_or_default();
     let accounts = db.list_user_accounts(user.user_id).unwrap_or_default();
 
+    let (rep_year, rep_q, is_reporting) = active_reporting_quarter(today);
     let mut ctx = String::new();
     ctx.push_str(&format!(
         "Поточна дата (Київ): {} (рік {}, {} квартал)\n",
         today, year, cur_q
     ));
+    if is_reporting {
+        ctx.push_str(&format!(
+            "Активний звітний період: Q{} {}\n",
+            rep_q, rep_year
+        ));
+    }
     ctx.push_str(&format!(
         "Профіль ФОП: {}, річний ліміт = {}, ЄСВ за себе = {}\n",
         user.profile_label(),
@@ -569,6 +597,30 @@ mod tests {
         assert_eq!(
             prev_quarter_start(NaiveDate::from_ymd_opt(2026, 12, 30).unwrap()),
             NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_active_reporting_quarter() {
+        assert_eq!(
+            active_reporting_quarter(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()),
+            (2026, 4, true)
+        );
+        assert_eq!(
+            active_reporting_quarter(NaiveDate::from_ymd_opt(2027, 2, 19).unwrap()),
+            (2026, 4, true)
+        );
+        assert_eq!(
+            active_reporting_quarter(NaiveDate::from_ymd_opt(2027, 2, 20).unwrap()),
+            (2027, 1, false)
+        );
+        assert_eq!(
+            active_reporting_quarter(NaiveDate::from_ymd_opt(2026, 5, 15).unwrap()),
+            (2026, 1, true)
+        );
+        assert_eq!(
+            active_reporting_quarter(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()),
+            (2026, 2, false)
         );
     }
 

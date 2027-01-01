@@ -5,6 +5,7 @@ use tracing::{error, info};
 
 use crate::bot::AppState;
 use crate::db::UserSettings;
+use crate::monobank::SyncMode;
 use crate::tax::{format_minor, format_uah, kyiv_now, round2, upcoming_deadlines};
 use crate::telegram::escape_html;
 
@@ -67,7 +68,16 @@ async fn sync_single_user(state: &AppState, user: &UserSettings) {
 
     match state
         .mono
-        .sync_range(user.user_id, &token, &state.db, &state.nbu, from_unix, to_unix, |_| {})
+        .sync_with_mode(
+            user.user_id,
+            &token,
+            &state.db,
+            &state.nbu,
+            from_unix,
+            to_unix,
+            SyncMode::Fast,
+            |_| {},
+        )
         .await
     {
         Ok(summary) => {
