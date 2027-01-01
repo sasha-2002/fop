@@ -1,7 +1,51 @@
 use anyhow::{anyhow, Context, Result};
+use std::io::{Cursor, Read};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+const MAX_EXTRACTED_PDF_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Finds and extracts the first `.pdf` file from a `.zip` archive (e.g. Diia / PFU archive
+/// containing `ok5.pdf` + `ok5.pdf.p7s`), skipping directories, `__MACOSX/`, and `.p7s` signatures.
+pub fn extract_pdf_from_zip(zip_bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+    let cursor = Cursor::new(zip_bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).context("Не вдалося відкрити ZIP-архів (пошкоджений файл?).")?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .context("Помилка читання запису в ZIP-архіві")?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        let lower = name.to_lowercase();
+        if lower.starts_with("__macosx/") || lower.ends_with(".p7s") || !lower.ends_with(".pdf") {
+            continue;
+        }
+
+        let mut buf = Vec::new();
+        entry
+            .by_ref()
+            .take(MAX_EXTRACTED_PDF_BYTES + 1)
+            .read_to_end(&mut buf)
+            .context("Не вдалося розпакувати PDF із ZIP-архіву")?;
+
+        if buf.len() as u64 > MAX_EXTRACTED_PDF_BYTES {
+            return Err(anyhow!("PDF усередині архіву перевищує ліміт 10 МБ."));
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        return Ok((name, buf));
+    }
+
+    Err(anyhow!(
+        "У цьому ZIP-архіві не знайдено PDF-файлу (перевір, чи всередині є довідка ОК-5 або Витяг ЄП у форматі .pdf)."
+    ))
+}
 
 use crate::tax::{format_uah, round2};
 
@@ -385,6 +429,25 @@ mod tests {
         assert!(!report.months_paid[0]);
         assert!(!report.months_paid[1]);
         assert_eq!(report.missing_months.len(), 10);
+    }
+
+    #[test]
+    fn test_extract_pdf_from_zip() {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("ok5.pdf.p7s", opts).unwrap();
+            writer.write_all(b"signature").unwrap();
+            writer.start_file("ok5.pdf", opts).unwrap();
+            writer.write_all(b"%PDF-1.4 sample content").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let (name, pdf) = extract_pdf_from_zip(&buf).unwrap();
+        assert_eq!(name, "ok5.pdf");
+        assert_eq!(pdf, b"%PDF-1.4 sample content");
     }
 
     #[test]

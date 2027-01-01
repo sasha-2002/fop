@@ -22,6 +22,7 @@ base64 = "0.22"
 qrcode = "0.14"
 png = "0.17"
 encoding_rs = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = true

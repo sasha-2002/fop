@@ -18,7 +18,7 @@ use crate::gemini::GeminiClient;
 use crate::monobank::{MonobankService, SyncMode};
 use crate::nbu::{currency_label, parse_currency_code, NbuClient};
 use crate::nbu_qr::{build_nbu_qr_url, is_valid_edrpou, is_valid_ua_iban, normalize_iban, render_qr_png};
-use crate::ok5::{extract_pdf_text, format_ok5_report, parse_ok5_text};
+use crate::ok5::{extract_pdf_from_zip, extract_pdf_text, format_ok5_report, parse_ok5_text};
 use crate::tax::{
     active_reporting_quarter, compute_quarter_summary, date_to_quarter, export_csv,
     format_context_for_ai, format_minor, format_uah, kyiv_now, prev_quarter_start, round2,
@@ -95,20 +95,16 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         }
     };
 
-    // Handle uploaded PDF documents (ОК-5, Витяг ЄП, or requisites PDF)
+    // Handle uploaded PDF or ZIP documents (ОК-5, Витяг ЄП, or requisites PDF/ZIP from Diia/PFU)
     if let Some(doc) = msg.document.clone() {
-        let is_pdf = doc
-            .mime_type
-            .as_deref()
-            .map(|m| m.eq_ignore_ascii_case("application/pdf"))
-            .unwrap_or(false)
-            || doc
-                .file_name
-                .as_deref()
-                .map(|n| n.to_lowercase().ends_with(".pdf"))
-                .unwrap_or(false);
-        if is_pdf {
-            handle_pdf_document(&state, &user, &doc).await;
+        let mime_lower = doc.mime_type.as_deref().unwrap_or("").to_lowercase();
+        let name_lower = doc.file_name.as_deref().unwrap_or("").to_lowercase();
+        let is_pdf = mime_lower == "application/pdf" || name_lower.ends_with(".pdf");
+        let is_zip = mime_lower == "application/zip"
+            || mime_lower == "application/x-zip-compressed"
+            || name_lower.ends_with(".zip");
+        if is_pdf || is_zip {
+            handle_pdf_document(&state, &user, &doc, is_zip && !is_pdf).await;
             return;
         }
     }
@@ -392,9 +388,9 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
         }
         "cb:upload_ok5_prompt" => {
             let _ = state.db.set_pending_action(user_id, "");
-            let text = "<b>🛡 Завантаж PDF-довідку ОК-5</b>\n\n\
+            let text = "<b>🛡 Завантаж довідку ОК-5 (PDF або ZIP)</b>\n\n\
                 1. У Дії: <i>Послуги → Довідки та витяги → ОК-5</i> (або на portal.pfu.gov.ua).\n\
-                2. Перешли або прикріпи PDF-файл прямо сюди в чат.\n\n\
+                2. Перешли або прикріпи <b>PDF або ZIP-архів</b> прямо сюди в чат (архів із .p7s теж підтримується).\n\n\
                 Я автоматично:\n\
                 • перевірю сплату ЄСВ за всі 12 місяців;\n\
                 • підтягну твої <b>ПІБ</b> та <b>ІПН</b> у профіль для XML.";
@@ -410,9 +406,9 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
         }
         "cb:upload_vytyah_prompt" => {
             let _ = state.db.set_pending_action(user_id, "");
-            let text = "<b>📋 Завантаж PDF Витяг платника ЄП</b>\n\n\
-                1. У Дії або на <i>cabinet.tax.gov.ua</i> завантаж <b>Витяг з реєстру платників єдиного податку</b> (PDF).\n\
-                2. Перешли або прикріпи PDF-файл прямо сюди в чат.\n\n\
+            let text = "<b>📋 Завантаж Витяг платника ЄП (PDF або ZIP)</b>\n\n\
+                1. У Дії або на <i>cabinet.tax.gov.ua</i> завантаж <b>Витяг з реєстру платників єдиного податку</b> (PDF або ZIP).\n\
+                2. Перешли або прикріпи файл прямо сюди в чат.\n\n\
                 Я автоматично заповню:\n\
                 • <b>ПІБ</b>, <b>ІПН</b>, <b>групу ФОП</b>, <b>ставку</b>, <b>КВЕД</b> і (якщо вказано) <b>код ДПІ</b>.";
             let markup = json!({
@@ -1656,14 +1652,14 @@ async fn cmd_xml(state: &AppState, user: &UserSettings, args: &[&str]) {
 async fn send_autofill_menu(state: &AppState, user: &UserSettings, edit_message_id: Option<i64>) {
     let text = "<b>📄 Автозаповнення з довідок / скріншоту</b>\n\n\
         Обери, що хочеш завантажити прямо в чат — я сам розпізнаю і збережу дані:\n\n\
-        • <b>ОК-5 (PDF)</b> — перевірка ЄСВ за 12 міс. + ПІБ і ІПН\n\
-        • <b>Витяг ЄП (PDF)</b> — ПІБ, ІПН, група, ставка, КВЕД\n\
+        • <b>ОК-5 (PDF або ZIP)</b> — перевірка ЄСВ за 12 міс. + ПІБ і ІПН\n\
+        • <b>Витяг ЄП (PDF або ZIP)</b> — ПІБ, ІПН, група, ставка, КВЕД\n\
         • <b>Скріншот / текст реквізитів</b> — IBAN і ЄДРПОУ для ЄП, ВЗ, ЄСВ";
 
     let markup = json!({
         "inline_keyboard": [
-            [{ "text": "🛡 Завантажити ОК-5 (PDF)", "callback_data": "cb:upload_ok5_prompt" }],
-            [{ "text": "📋 Завантажити Витяг ЄП (PDF)", "callback_data": "cb:upload_vytyah_prompt" }],
+            [{ "text": "🛡 Завантажити ОК-5 (PDF / ZIP)", "callback_data": "cb:upload_ok5_prompt" }],
+            [{ "text": "📋 Завантажити Витяг ЄП (PDF / ZIP)", "callback_data": "cb:upload_vytyah_prompt" }],
             [{ "text": "📸 Скріншот / текст реквізитів (IBAN)", "callback_data": "cb:upload_req_prompt" }],
             [{ "text": "⬅️ Назад до налаштувань", "callback_data": "cb:settings" }]
         ]
@@ -1885,10 +1881,15 @@ async fn handle_req_autofill_text(state: &AppState, user: &UserSettings, raw_tex
         .await;
 }
 
-async fn handle_pdf_document(state: &AppState, user: &UserSettings, doc: &Document) {
+async fn handle_pdf_document(state: &AppState, user: &UserSettings, doc: &Document, is_zip: bool) {
+    let status_text = if is_zip {
+        "📦 Отримав ZIP-архів. Розпаковую та аналізую PDF..."
+    } else {
+        "📄 Отримав PDF. Аналізую документ..."
+    };
     let _ = state
         .tg
-        .send_message(user.chat_id, "📄 Отримав PDF. Аналізую документ...", None, None)
+        .send_message(user.chat_id, status_text, None, None)
         .await;
 
     if doc.file_size.unwrap_or(0) > 10 * 1024 * 1024 {
@@ -1903,14 +1904,25 @@ async fn handle_pdf_document(state: &AppState, user: &UserSettings, doc: &Docume
             return;
         }
     };
-    let bytes = match state.tg.download_file(&file_path).await {
+    let raw_bytes = match state.tg.download_file(&file_path).await {
         Ok(b) => b,
         Err(e) => {
-            send_err(state, user.chat_id, &format!("Не вдалося завантажити PDF: {}", e)).await;
+            send_err(state, user.chat_id, &format!("Не вдалося завантажити файл: {}", e)).await;
             return;
         }
     };
-    let text = match extract_pdf_text(&bytes).await {
+    let pdf_bytes = if is_zip {
+        match extract_pdf_from_zip(&raw_bytes) {
+            Ok((_name, bytes)) => bytes,
+            Err(e) => {
+                send_err(state, user.chat_id, &e.to_string()).await;
+                return;
+            }
+        }
+    } else {
+        raw_bytes
+    };
+    let text = match extract_pdf_text(&pdf_bytes).await {
         Ok(t) => t,
         Err(e) => {
             send_err(state, user.chat_id, &e.to_string()).await;
