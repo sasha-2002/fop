@@ -93,7 +93,7 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         return;
     }
 
-    let (user, _is_new) = match state
+    let (mut user, _is_new) = match state
         .db
         .get_or_create_user(user_id, chat_id, username, first_name)
     {
@@ -105,6 +105,73 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         }
     };
 
+    // Allow bottom keyboard buttons and navigation slash commands to ALWAYS escape any pending input state
+    let early_raw_text = msg.text.as_deref().unwrap_or("").trim();
+    let mapped_button = match early_raw_text {
+        "📊 Статус" => Some("/status"),
+        "🔄 Синхр. Mono" => Some("/sync"),
+        "📝 Декларація" => Some("/declaration"),
+        "📅 Дедлайни" => Some("/deadlines"),
+        "📋 Операції" => Some("/txs"),
+        "⚙️ Налаштування" => Some("/settings"),
+        _ => None,
+    };
+    let is_nav_slash = early_raw_text.starts_with('/') && {
+        let cmd_word = early_raw_text
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        matches!(
+            cmd_word.as_str(),
+            "/cancel"
+                | "/start"
+                | "/help"
+                | "/settings"
+                | "/status"
+                | "/sync"
+                | "/sync_year"
+                | "/quarter"
+                | "/declaration"
+                | "/pay"
+                | "/xml"
+                | "/txs"
+                | "/deadlines"
+                | "/export"
+                | "/clear"
+                | "/admin_stats"
+        )
+    };
+
+    if !user.pending_action.is_empty() && (mapped_button.is_some() || is_nav_slash) {
+        let was_kep = user.pending_action == "awaiting_kep_file"
+            || user.pending_action == "awaiting_kep_password";
+        if was_kep {
+            let mut map = state.ephemeral_keps.lock().await;
+            if let Some(mut old) = map.remove(&user_id) {
+                old.key_bytes.fill(0);
+            }
+        }
+        let _ = state.db.set_pending_action(user_id, "");
+        user.pending_action.clear();
+
+        if early_raw_text.eq_ignore_ascii_case("/cancel") {
+            let note = if was_kep {
+                "Вхід через КЕП скасовано. Ключ стерто з оперативної пам'яті."
+            } else {
+                "Активну дію скасовано."
+            };
+            let _ = state
+                .tg
+                .send_message(chat_id, note, None, Some(main_keyboard()))
+                .await;
+            return;
+        }
+    }
+
     // Handle ephemeral KEP file upload BEFORE normal PDF/ZIP handlers
     if user.pending_action == "awaiting_kep_file" {
         if let Some(doc) = msg.document.clone() {
@@ -112,23 +179,10 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
             handle_kep_file_upload(&state, &user, &doc).await;
             return;
         }
-        let raw_cancel = msg.text.as_deref().unwrap_or("").trim();
-        if raw_cancel.eq_ignore_ascii_case("/cancel") {
-            let mut map = state.ephemeral_keps.lock().await;
-            if let Some(mut old) = map.remove(&user_id) {
-                old.key_bytes.fill(0);
-            }
-            let _ = state.db.set_pending_action(user_id, "");
-            let _ = state
-                .tg
-                .send_message(chat_id, "Вхід через КЕП скасовано.", None, Some(main_keyboard()))
-                .await;
-            return;
-        }
         send_err(
             &state,
             chat_id,
-            "Надішли файлом свій КЕП (наприклад .jks, Key-6.dat, .pfx, .pk8, .zs2) або /cancel.",
+            "Надішли файлом свій КЕП (наприклад .jks, Key-6.dat, .pfx, .pk8, .zs2) або натисни будь-яку кнопку меню.",
         )
         .await;
         return;
