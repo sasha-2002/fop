@@ -43,6 +43,7 @@ pub struct UserSettings {
     pub tax_esv_edrpou: String,
     pub tax_esv_name: String,
     pub esv_overpayment_uah: f64,
+    #[allow(dead_code)]
     pub dps_last_sync: String,
 }
 

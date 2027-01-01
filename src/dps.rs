@@ -2,7 +2,8 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::io::{Cursor, Read};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -19,6 +20,8 @@ pub const DEFAULT_KEP_HELPER_PATH: &str = "/var/www/fop-bot/kep-helper/sign.js";
 #[serde(rename_all = "camelCase")]
 struct KepSignRequest<'a> {
     key_base64: String,
+    #[serde(default)]
+    certs_base64: Vec<String>,
     password: &'a str,
     tin_hint: &'a str,
 }
@@ -70,6 +73,86 @@ pub struct DpsCabinetSnapshot {
     pub esv_overpayment_uah: f64,
 }
 
+/// Extracts a KEP private key and optional certificate files from a raw key or in-RAM `.zip` bundle.
+/// Never writes anything to disk.
+pub fn extract_kep_bundle_from_bytes(raw: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_CERT_BYTES: u64 = 128 * 1024;
+    const MAX_CERTS: usize = 16;
+
+    if !raw.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return Ok((raw.to_vec(), Vec::new()));
+    }
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(raw))
+        .context("Не вдалося відкрити ZIP-архів із КЕП")?;
+
+    let mut best_key: Option<(u8, Vec<u8>)> = None;
+    let mut certs: Vec<Vec<u8>> = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.is_dir() || entry.size() == 0 || entry.size() > MAX_ENTRY_BYTES {
+            continue;
+        }
+        let name_lower = entry.name().to_lowercase();
+        let file_name = name_lower
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&name_lower);
+
+        let key_priority = if file_name == "key-6.dat" {
+            Some(0u8)
+        } else if file_name.ends_with(".jks") || file_name.ends_with(".pfx") {
+            Some(1u8)
+        } else if file_name.ends_with(".dat")
+            || file_name.ends_with(".zs2")
+            || file_name.ends_with(".pk8")
+            || file_name.ends_with(".key")
+        {
+            Some(2u8)
+        } else {
+            None
+        };
+
+        if let Some(prio) = key_priority {
+            if best_key.as_ref().map(|(p, _)| prio < *p).unwrap_or(true) {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    if let Some((_, mut prev)) = best_key.replace((prio, buf)) {
+                        prev.fill(0);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let is_cert = file_name.ends_with(".cer")
+            || file_name.ends_with(".crt")
+            || file_name.ends_with(".pem");
+        if is_cert && certs.len() < MAX_CERTS && entry.size() <= MAX_CERT_BYTES {
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                certs.push(buf);
+            }
+        }
+    }
+
+    let Some((_, key_bytes)) = best_key else {
+        for c in &mut certs {
+            c.fill(0);
+        }
+        return Err(anyhow!(
+            "У ZIP-архіві не знайдено файл ключа (.dat/.jks/.pfx/.zs2)."
+        ));
+    };
+
+    Ok((key_bytes, certs))
+}
+
 /// Runs the ephemeral Node.js `jkurwa` DSTU 4145 signer passing key + password ONLY via stdin.
 /// Nothing is written to disk. Enforces a 30s timeout.
 pub async fn sign_kep_in_ram(
@@ -78,8 +161,18 @@ pub async fn sign_kep_in_ram(
     password: &str,
     tin_hint: &str,
 ) -> Result<KepSignResult> {
-    let payload = serde_json::to_vec(&KepSignRequest {
-        key_base64: STANDARD.encode(key_bytes),
+    let (mut key_buf, mut cert_bufs) = extract_kep_bundle_from_bytes(key_bytes)?;
+    let key_base64 = STANDARD.encode(&key_buf);
+    key_buf.fill(0);
+
+    let certs_base64: Vec<String> = cert_bufs.iter().map(|c| STANDARD.encode(c)).collect();
+    for c in &mut cert_bufs {
+        c.fill(0);
+    }
+
+    let mut payload = serde_json::to_vec(&KepSignRequest {
+        key_base64,
+        certs_base64,
         password,
         tin_hint,
     })
@@ -95,11 +188,12 @@ pub async fn sign_kep_in_ram(
         .with_context(|| format!("Не вдалося запустити крипто-модуль ({})", helper_path))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&payload)
-            .await
-            .context("Не вдалося передати КЕП у крипто-модуль")?;
+        let write_res = stdin.write_all(&payload).await;
+        payload.fill(0);
+        write_res.context("Не вдалося передати КЕП у крипто-модуль")?;
         drop(stdin);
+    } else {
+        payload.fill(0);
     }
 
     let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
@@ -481,6 +575,33 @@ fn find_kved(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    #[test]
+    fn test_extract_kep_bundle_raw_and_zip() {
+        let raw = b"RAW_KEY_BYTES";
+        let (k, c) = extract_kep_bundle_from_bytes(raw).unwrap();
+        assert_eq!(k, raw);
+        assert!(c.is_empty());
+
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("folder/Key-6.dat", opts).unwrap();
+            zw.write_all(b"KEY_CONTENT").unwrap();
+            zw.start_file("folder/user.cer", opts).unwrap();
+            zw.write_all(b"CERT_CONTENT").unwrap();
+            zw.start_file("folder/readme.txt", opts).unwrap();
+            zw.write_all(b"IGNORE_ME").unwrap();
+            zw.finish().unwrap();
+        }
+        let (k2, c2) = extract_kep_bundle_from_bytes(&zip_buf).unwrap();
+        assert_eq!(k2, b"KEY_CONTENT");
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0], b"CERT_CONTENT");
+    }
 
     #[test]
     fn test_parse_payer_card_json() {

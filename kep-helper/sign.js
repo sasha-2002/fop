@@ -4,18 +4,29 @@ const { Box } = require("jkurwa");
 const gost89 = require("gost89");
 
 const CMP_SERVERS = [
+  "https://ca.tax.gov.ua/services/cmp/",
+  "https://ca.monobank.ua/services/cmp/",
+  "https://acsk.privatbank.ua/services/cmp/",
+  "https://ca.vchasno.ua/services/cmp/",
+  "https://ca.diia.gov.ua/services/cmp/",
+  "https://ca.depositsign.com/services/cmp/",
   "http://acskidd.gov.ua/services/cmp/",
   "http://acsk.privatbank.ua/services/cmp/",
-  "http://ca.diia.gov.ua/services/cmp/",
-  "http://ca.informjust.ua/services/cmp/",
+  "https://uakey.com.ua/services/cmp/",
   "http://uakey.com.ua/services/cmp/",
+  "https://ca.informjust.ua/services/cmp/",
+  "http://ca.informjust.ua/services/cmp/",
+  "https://csk.ukrsibbank.com/services/cmp/",
+  "https://ca.pumb.ua/services/cmp/",
+  "https://ca.sensebank.com.ua/services/cmp/",
+  "https://ca.aval.ua/services/cmp/",
+  "https://acsk.treasury.gov.ua/services/cmp/",
+  "https://ca.credit-agricole.ua/services/cmp/",
   "http://cesaris.itsway.kiev.ua/services/cmp/",
-  "http://csk.ukrsibbank.com/services/cmp/",
   "http://ca.oschadbank.ua/services/cmp/",
-  "http://acsk.treasury.gov.ua/services/cmp/",
-  "http://ca.depositsign.com/services/cmp/",
-  "http://ca.e-life.com.ua/services/cmp/",
-  "http://ca.credit-agricole.ua/services/cmp/"
+  "https://ca.masterkey.ua/services/cmp/",
+  "http://masterkey.ua/services/cmp/",
+  "http://ca.e-life.com.ua/services/cmp/"
 ];
 
 async function readStdin() {
@@ -27,10 +38,14 @@ async function readStdin() {
 }
 
 function queryHttp(method, url, headers, payload, cb) {
+  const normalizedHeaders = Object.fromEntries(
+    Object.entries(headers || {}).map(([k, v]) => [k, String(v)])
+  );
   const opts = {
     method: method || "POST",
-    headers: headers || {},
-    signal: AbortSignal.timeout(8000)
+    headers: normalizedHeaders,
+    redirect: "follow",
+    signal: AbortSignal.timeout(6000)
   };
   if (payload && opts.method !== "GET" && opts.method !== "HEAD") {
     opts.body = payload;
@@ -98,21 +113,44 @@ async function main() {
     return fail("Invalid base64 key");
   }
 
+  const certsBase64 = Array.isArray(req.certsBase64) ? req.certsBase64 : [];
+  const certBuffers = [];
+  for (const c of certsBase64) {
+    const trimmed = String(c || "").trim();
+    if (!trimmed) continue;
+    try {
+      const b = Buffer.from(trimmed, "base64");
+      if (b.length) certBuffers.push(b);
+    } catch (_) {}
+  }
+
   let box;
   try {
+    const baseAlgo = gost89.compat.algos();
+    const algo = {
+      ...baseAlgo,
+      hashes: {
+        Gost34311: baseAlgo.hash,
+        Dstu4145le: baseAlgo.hash
+      }
+    };
     box = new Box({
-      algo: gost89.compat.algos(),
+      algo,
       query: queryHttp
     });
     box.load({
       keyBuffers: [keyBuf],
+      certBuffers,
       password
     });
   } catch (e) {
     return fail(e && e.message ? e.message : "Failed to decrypt key (wrong password or unsupported format)");
   } finally {
-    // Wipe raw key buffer ASAP once loaded into box
+    // Wipe raw key and cert buffers ASAP once loaded into box
     keyBuf.fill(0);
+    for (const cb of certBuffers) {
+      cb.fill(0);
+    }
   }
 
   // If the key container didn't embed certificates (e.g. DPS Key-6.dat), try CMP lookup.
@@ -125,7 +163,14 @@ async function main() {
   }
 
   if (!hasCompleteKey) {
-    return fail("Не знайдено сертифікат для цього ключа (ні всередині файлу, ні через CMP). Спробуй .jks/.pfx або завантаж сертифікат.");
+    const keyCount = Array.isArray(box.keys) ? box.keys.filter((k) => k && k.priv).length : 0;
+    return fail(
+      "Не знайдено сертифікат для цього ключа (ключів у файлі: " +
+        keyCount +
+        ", перевірено CMP-серверів: " +
+        CMP_SERVERS.length +
+        "). Спробуй надіслати .zip архів (ключ + .cer) або .jks/.pfx."
+    );
   }
 
   let keyEntry;

@@ -182,7 +182,7 @@ pub async fn handle_message(state: Arc<AppState>, msg: Message) {
         send_err(
             &state,
             chat_id,
-            "Надішли файлом свій КЕП (наприклад .jks, Key-6.dat, .pfx, .pk8, .zs2) або натисни будь-яку кнопку меню.",
+            "Надішли файлом свій КЕП (наприклад .jks, Key-6.dat, .pfx, .pk8, .zs2 або .zip з ключем + .cer) або натисни будь-яку кнопку меню.",
         )
         .await;
         return;
@@ -517,7 +517,7 @@ pub async fn handle_callback_query(state: Arc<AppState>, cb: CallbackQuery) {
                 • <b>Бюджетні IBAN-рахунки</b> для ЄП, ВЗ та ЄСВ\n\
                 • <b>Стан розрахунків:</b> переплати й борги (зокрема переплату по ЄСВ!)\n\n\
                 🔒 <b>Безпека:</b> файл ключа і пароль <b>НЕ зберігаються на диску</b> — обидва повідомлення миттєво видаляються з чату, ключ використовується лише в оперативній пам'яті (TTL 3 хв) і одразу стирається після запиту.\n\n\
-                <b>Крок 1/2:</b> надішли файл свого КЕП (<code>.jks</code>, <code>Key-6.dat</code>, <code>.pfx</code>, <code>.pk8</code>, <code>.zs2</code>).";
+                <b>Крок 1/2:</b> надішли файл свого КЕП (<code>.jks</code>, <code>Key-6.dat</code>, <code>.pfx</code>, <code>.pk8</code>, <code>.zs2</code> або <code>.zip</code> з ключем + <code>.cer</code>).";
             let markup = json!({
                 "inline_keyboard": [
                     [{ "text": "❌ Скасувати", "callback_data": "cb:cancel_action" }]
